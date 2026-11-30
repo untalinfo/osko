@@ -28,7 +28,7 @@ protocol OSKOAIManaging: AnyObject {
         context: String,
         onToken: @escaping @MainActor (String) -> Void
     ) async throws -> String
-    func extractMemoryObservation(userPrompt: String, aiResponse: String) async -> String?
+    func extractMemoryFacts(userPrompt: String, aiResponse: String) async -> [MemoryFact]
 }
 
 extension OSKOAIManaging {
@@ -63,7 +63,8 @@ class OSKOViewModel: ObservableObject {
 
     // Panel expansion & gaze tracking state
     @Published private(set) var isPanelExpanded: Bool = false
-    @Published private(set) var eyeGazeOffset: CGSize = .zero
+    /// Updated by global cursor gaze tracking without firing `objectWillChange` on `OSKOViewModel`.
+    private(set) var eyeGazeOffset: CGSize = .zero
 
     // Voice senses state (STT & TTS)
     @Published var isVoiceOutputEnabled: Bool = true {
@@ -89,11 +90,31 @@ class OSKOViewModel: ObservableObject {
     private let logger = Logger(subsystem: "com.infodev.OSKO", category: "ViewModel")
     private let aiManager: any OSKOAIManaging
     private let memoryManager: any OSKOMemoryManaging
+    /// True for the real app (autoLoad): longer waits, shorter history, extraction waits for TTS to finish.
+    private let isLiveSession: Bool
+    /// Cheap pre-filter that skips obvious non-content (greetings, thanks, pure questions). Not a keyword gate.
+    private let preFilterMemoryExtraction: Bool
     let voiceSynthesizer: any OSKOVoiceSynthesizing
     let speechRecognizer: any OSKOSpeechRecognizing
 
+    nonisolated static let blankResponseFallback = "Me quedé en blanco un segundo. ¿Me lo repites?"
+
     private(set) var lastResponseTask: Task<Void, Never>?
     private(set) var lastMemoryExtractionTask: Task<Void, Never>?
+
+    /// Exchanges waiting for memory extraction. One worker drains them serially; the queue is bounded so a
+    /// burst of messages never piles up model calls (oldest is dropped, with a log).
+    private struct MemoryExchange: Sendable {
+        let user: String
+        let assistant: String
+        /// Facts the deterministic extractor already saved for this message; they win over the LLM's.
+        var ruleFacts: [RuleFact] = []
+    }
+    nonisolated private static let maxPendingExtractions = 2
+    private var pendingExtractions: [MemoryExchange] = []
+    private var inFlightExtraction: MemoryExchange?
+    private var isExtractionRunning = false
+    private var extractionGeneration = 0
     private(set) var silenceAutoSendTask: Task<Void, Never>?
 
     init(
@@ -102,17 +123,20 @@ class OSKOViewModel: ObservableObject {
         voiceSynthesizer: (any OSKOVoiceSynthesizing)? = nil,
         speechRecognizer: (any OSKOSpeechRecognizing)? = nil,
         autoLoad: Bool = true,
+        preFilterMemoryExtraction: Bool = true,
         isVoiceOutputEnabled: Bool = true,
         enableAutoSendOnSilence: Bool? = nil,
-        speechSilenceAutoSendDelay: TimeInterval = 1.4
+        speechSilenceAutoSendDelay: TimeInterval = 1.0
     ) {
         let resolvedAI = aiManager ?? AIModelManager()
-        let resolvedMemory = memoryManager ?? OSKOMemoryManager()
+        let resolvedMemory = memoryManager ?? SQLiteMemoryStore()
         let resolvedSynthesizer = voiceSynthesizer ?? OSKOVoiceSynthesizer(enableAudioPlayback: autoLoad)
         let resolvedRecognizer = speechRecognizer ?? OSKOSpeechRecognizer()
 
         self.aiManager = resolvedAI
         self.memoryManager = resolvedMemory
+        self.isLiveSession = autoLoad
+        self.preFilterMemoryExtraction = preFilterMemoryExtraction
         self.voiceSynthesizer = resolvedSynthesizer
         self.speechRecognizer = resolvedRecognizer
         self.isVoiceOutputEnabled = isVoiceOutputEnabled
@@ -151,7 +175,7 @@ class OSKOViewModel: ObservableObject {
     private func scheduleAutoSendAfterSilence(isFinal: Bool) {
         guard enableAutoSendOnSilence else { return }
         silenceAutoSendTask?.cancel()
-        let waitDuration = isFinal ? min(0.35, speechSilenceAutoSendDelay) : speechSilenceAutoSendDelay
+        let waitDuration = isFinal ? min(0.25, speechSilenceAutoSendDelay) : speechSilenceAutoSendDelay
 
         silenceAutoSendTask = Task { @MainActor [weak self] in
             guard let self else { return }
@@ -261,7 +285,8 @@ class OSKOViewModel: ObservableObject {
         }
     }
 
-    func updateGaze(forCursorScreenPoint cursorPoint: NSPoint, bodyCenterOverride: NSPoint? = nil) {
+    @discardableResult
+    func updateGaze(forCursorScreenPoint cursorPoint: NSPoint, bodyCenterOverride: NSPoint? = nil) -> CGSize {
         let bodyCenter = bodyCenterOverride
             ?? bodyScreenCenterProvider?()
             ?? NSPoint(x: 720, y: 880)
@@ -279,6 +304,7 @@ class OSKOViewModel: ObservableObject {
             || abs(nextOffset.height - eyeGazeOffset.height) > 0.015 {
             eyeGazeOffset = nextOffset
         }
+        return eyeGazeOffset
     }
 
     private func syncSpeechRecognizerState() {
@@ -291,6 +317,8 @@ class OSKOViewModel: ObservableObject {
     func sendMessage() {
         silenceAutoSendTask?.cancel()
         silenceAutoSendTask = nil
+        // The reply has priority over memory work: pause extraction (its exchange is re-queued) so the model is free.
+        interruptMemoryExtraction()
 
         let trimmedInput = userInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedInput.isEmpty, !isThinking, isModelLoaded else { return }
@@ -301,15 +329,26 @@ class OSKOViewModel: ObservableObject {
         }
         voiceSynthesizer.stopSpeaking()
 
-        let priorHistory = Array(chatHistory.filter { !$0.isError }.suffix(16))
+        let historyLimit = isLiveSession ? 6 : 16
+        let priorHistory = Array(chatHistory.filter { !$0.isError }.suffix(historyLimit))
         chatHistory.append(ChatMessage(text: trimmedInput, isUser: true))
         userInput = ""
 
         isThinking = true
         currentEmotion = .concentration
 
+        // Deterministic extraction first: explicit statements are saved right away, independent of the model,
+        // the pre-filter, TTS and the LLM extraction that may follow.
+        let ruleFacts = RuleBasedFactExtractor.extractDetailed(from: trimmedInput)
+
         lastResponseTask = Task { [weak self] in
             guard let self else { return }
+            for ruleFact in ruleFacts {
+                await self.memoryManager.saveFact(ruleFact.fact)
+            }
+            if !ruleFacts.isEmpty {
+                self.logger.debug("Rule-based memory extraction saved \(ruleFacts.count, privacy: .public) fact(s)")
+            }
             let context = await self.memoryManager.retrieveRelevantMemories(for: trimmedInput)
             var rawResponse = ""
             var assistantMessageID: UUID?
@@ -335,13 +374,20 @@ class OSKOViewModel: ObservableObject {
                     }
                 }
 
-                let parsed = CharacterEngine.parseResponse(fullResponse)
+                var parsed = CharacterEngine.parseResponse(fullResponse)
+                var usedBlankFallback = false
+                if parsed.cleanText.isEmpty {
+                    // Never leave the user staring at nothing (tag-only/empty model output).
+                    self.logger.error("Blank model response after retry; showing fallback line")
+                    parsed = CharacterEngine.ParsedResponse(cleanText: Self.blankResponseFallback, emotion: parsed.emotion)
+                    usedBlankFallback = true
+                }
                 if !parsed.cleanText.isEmpty {
                     if let existingID = assistantMessageID,
                        let index = self.chatHistory.firstIndex(where: { $0.id == existingID }) {
                         self.chatHistory[index].text = parsed.cleanText
                     } else {
-                        self.chatHistory.append(ChatMessage(text: parsed.cleanText, isUser: false))
+                        self.chatHistory.append(ChatMessage(text: parsed.cleanText, isUser: false, isError: usedBlankFallback))
                     }
                 } else if let existingID = assistantMessageID,
                           let index = self.chatHistory.firstIndex(where: { $0.id == existingID }) {
@@ -351,6 +397,7 @@ class OSKOViewModel: ObservableObject {
                 self.currentEmotion = parsed.emotion
                 self.isThinking = false
 
+                if usedBlankFallback { return }
                 guard !parsed.cleanText.isEmpty else { return }
                 let assistantOutput = parsed.cleanText
                 if self.isVoiceOutputEnabled {
@@ -361,18 +408,16 @@ class OSKOViewModel: ObservableObject {
                     )
                 }
 
-                let aiManager = self.aiManager
-                let memoryManager = self.memoryManager
-                let logger = self.logger
-                self.lastMemoryExtractionTask = Task {
-                    if let observation = await aiManager.extractMemoryObservation(
-                        userPrompt: trimmedInput,
-                        aiResponse: assistantOutput
-                    ) {
-                        logger.debug("Extracted memory observation")
-                        await memoryManager.saveObservation(content: observation)
-                    }
+                // The pre-filter only gates the LLM call; the rule facts were already saved above.
+                if MemoryExtractionPreFilter.isQuestionMessage(trimmedInput) {
+                    self.logger.debug("Memory extraction skipped: the message is a question")
+                    return
                 }
+                if self.preFilterMemoryExtraction && !MemoryExtractionPreFilter.shouldExtract(from: trimmedInput) {
+                    self.logger.debug("Memory extraction skipped by pre-filter")
+                    return
+                }
+                self.enqueueMemoryExtraction(MemoryExchange(user: trimmedInput, assistant: assistantOutput, ruleFacts: ruleFacts))
             } catch is CancellationError {
                 self.isThinking = false
                 self.currentEmotion = .idle
@@ -399,6 +444,92 @@ class OSKOViewModel: ObservableObject {
                     self.chatHistory.append(ChatMessage(text: fallback, isUser: false, isError: true))
                 }
             }
+        }
+    }
+
+    // MARK: Memory extraction queue
+
+    private func enqueueMemoryExtraction(_ exchange: MemoryExchange) {
+        pendingExtractions.append(exchange)
+        while pendingExtractions.count > Self.maxPendingExtractions {
+            pendingExtractions.removeFirst()
+            logger.debug("Memory extraction queue full: dropped the oldest pending exchange")
+        }
+        startMemoryExtractionWorkerIfNeeded()
+    }
+
+    /// Cancels the running worker and puts its in-flight exchange back at the head of the queue.
+    private func interruptMemoryExtraction() {
+        guard isExtractionRunning else { return }
+        lastMemoryExtractionTask?.cancel()
+        extractionGeneration += 1 // anything the cancelled worker still tries to do is ignored
+        isExtractionRunning = false
+        if let inFlight = inFlightExtraction {
+            pendingExtractions.insert(inFlight, at: 0)
+            inFlightExtraction = nil
+            while pendingExtractions.count > Self.maxPendingExtractions {
+                pendingExtractions.removeFirst()
+                logger.debug("Memory extraction queue full: dropped the oldest pending exchange")
+            }
+        }
+    }
+
+    private func startMemoryExtractionWorkerIfNeeded() {
+        guard !isExtractionRunning, !pendingExtractions.isEmpty else { return }
+        isExtractionRunning = true
+        extractionGeneration += 1
+        let generation = extractionGeneration
+        lastMemoryExtractionTask = Task { [weak self] in
+            await self?.drainMemoryExtractions(generation: generation)
+        }
+    }
+
+    private func drainMemoryExtractions(generation: Int) async {
+        let aiManager = self.aiManager
+        let memoryManager = self.memoryManager
+        let synthesizer = self.voiceSynthesizer
+        defer {
+            // Only the current worker may release the slot (an interrupted one was already released).
+            if generation == extractionGeneration {
+                isExtractionRunning = false
+                inFlightExtraction = nil
+            }
+        }
+
+        while generation == extractionGeneration, !Task.isCancelled, !pendingExtractions.isEmpty {
+            if isLiveSession {
+                // Never compete with speech playback.
+                while synthesizer.isSpeaking && !Task.isCancelled {
+                    try? await Task.sleep(for: .milliseconds(250))
+                }
+            }
+            guard generation == extractionGeneration, !Task.isCancelled, !pendingExtractions.isEmpty else { break }
+
+            let exchange = pendingExtractions.removeFirst()
+            inFlightExtraction = exchange
+            let llmFacts = await aiManager.extractMemoryFacts(userPrompt: exchange.user, aiResponse: exchange.assistant)
+            let merged = RuleBasedFactExtractor.merge(ruleFacts: exchange.ruleFacts, llmFacts: llmFacts)
+            // LLM facts may add or confirm, never flip a stored like/dislike (only explicit statements do).
+            var facts: [MemoryFact] = []
+            for fact in merged {
+                if await memoryManager.contradictsStoredPreference(fact) {
+                    logger.debug("Memory extraction dropped an LLM fact that contradicts a stored preference (reason: polarityFlip)")
+                } else {
+                    facts.append(fact)
+                }
+            }
+            if facts.count != llmFacts.count {
+                logger.debug("Memory merge: \(llmFacts.count - facts.count, privacy: .public) LLM fact(s) dropped in favor of rule facts")
+            }
+            // Interrupted or cancelled while the model ran: the interrupter already re-queued the exchange.
+            guard generation == extractionGeneration, !Task.isCancelled else { return }
+            inFlightExtraction = nil
+
+            for fact in facts {
+                guard generation == extractionGeneration, !Task.isCancelled else { return }
+                await memoryManager.saveFact(fact)
+            }
+            logger.debug("Memory extraction saved \(facts.count, privacy: .public) fact(s)")
         }
     }
 }

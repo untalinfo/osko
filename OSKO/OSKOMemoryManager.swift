@@ -11,7 +11,13 @@ import os
 protocol OSKOMemoryManaging: Actor {
     func warmUp()
     func saveObservation(content: String, tags: [String])
+    /// Saves a validated, typed fact. Backends with `topic_key` upsert semantics replace an older fact with the
+    /// same key; the default implementation stores the sentence as a plain observation.
+    func saveFact(_ fact: MemoryFact)
     func retrieveRelevantMemories(for prompt: String) -> String
+    /// True when `fact` is a like/dislike whose opposite polarity is already stored for the same item.
+    /// LLM-sourced facts that conflict are dropped: only explicit user statements (rule extractor) may flip.
+    func contradictsStoredPreference(_ fact: MemoryFact) -> Bool
 }
 
 extension OSKOMemoryManaging {
@@ -20,6 +26,12 @@ extension OSKOMemoryManaging {
     func saveObservation(content: String) {
         saveObservation(content: content, tags: [])
     }
+
+    func saveFact(_ fact: MemoryFact) {
+        saveObservation(content: fact.content, tags: [fact.type.rawValue])
+    }
+
+    func contradictsStoredPreference(_ fact: MemoryFact) -> Bool { false }
 }
 
 /// OSKOMemoryManager implements a persistent observation store for OSKO.
@@ -63,66 +75,45 @@ actor OSKOMemoryManager: OSKOMemoryManaging {
     }
 
     nonisolated private static let maxObservations = 100
-    nonisolated private static let identityQueryTerms: Set<String> = [
-        // Spanish
-        "nombre", "llamo", "llama", "quien", "soy", "identidad",
-        "oscar", "usuario", "recuerdas", "gusto", "gustos",
-        "preferencia", "preferencias", "prefiero", "vivo", "vive",
-        "trabajo", "trabaja",
-        // English
-        "user", "name", "who", "identity", "remember", "preference",
-        "preferences", "prefer", "like", "likes", "live", "lives",
-        "work", "works", "myself", "favorite", "favourite", "called",
-    ]
-    nonisolated private static let identityPhrases = [
-        // Spanish
-        "sobre mi", "sabes de mi", "quien soy", "como me llamo",
-        "que recuerdas de mi", "acerca de mi",
-        // English
-        "about me", "know about me", "who am i", "what is my name",
-        "whats my name", "what s my name", "do you remember me",
-        "remember about me", "tell me about myself",
-    ]
-    nonisolated private static let identityContentTerms: Set<String> = [
-        // Spanish
-        "nombre", "llama", "soy", "identidad", "usuario", "oscar",
-        "preferencia", "prefiere", "gusta", "vive", "trabaja",
-        // English
-        "name", "called", "identity", "user", "prefer", "prefers",
-        "preference", "preferences", "like", "likes", "love", "loves",
-        "live", "lives", "work", "works", "favorite", "favourite",
-    ]
-
     private let logger = Logger(subsystem: "com.infodev.OSKO", category: "Memory")
     private let storageURL: URL
     private var cachedMemories: [Observation]?
+
+    /// `~/Library/Application Support/OSKO` (shared by every memory backend).
+    nonisolated static func defaultStorageDirectory() -> URL {
+        let baseDir = FileManager.default
+            .urls(for: .applicationSupportDirectory, in: .userDomainMask)
+            .first ?? FileManager.default.temporaryDirectory
+        return baseDir.appendingPathComponent("OSKO", isDirectory: true)
+    }
 
     init(storageURL: URL? = nil) {
         if let storageURL {
             self.storageURL = storageURL
         } else {
-            let baseDir = FileManager.default
-                .urls(for: .applicationSupportDirectory, in: .userDomainMask)
-                .first ?? FileManager.default.temporaryDirectory
-            let appSupportDir = baseDir.appendingPathComponent("OSKO", isDirectory: true)
-            self.storageURL = appSupportDir.appendingPathComponent("osko_memory.json")
+            self.storageURL = Self.defaultStorageDirectory().appendingPathComponent("osko_memory.json")
         }
     }
 
     /// Preloads observations from disk and triggers corrupt-file backup recovery immediately if needed.
     func warmUp() {
-        _ = loadMemories()
+        let memories = loadMemories()
+        let cleaned = memories.filter { !MemoryTextRules.isPollutedObservation($0.content) }
+        if cleaned.count != memories.count {
+            cachedMemories = cleaned
+            saveToDisk(cleaned)
+        }
     }
 
-    /// Saves a new observation if it is non-empty and not a duplicate, capping total stored entries.
+    /// Saves a new observation if it is non-empty, unpolluted, and not a duplicate, capping total stored entries.
     func saveObservation(content: String, tags: [String] = []) {
         let trimmedContent = content.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedContent.isEmpty else { return }
+        guard !trimmedContent.isEmpty, !MemoryTextRules.isPollutedObservation(trimmedContent) else { return }
 
         var memories = loadMemories()
-        let normalizedCandidate = Self.normalizeForComparison(trimmedContent)
+        let normalizedCandidate = MemoryTextRules.normalizeForComparison(trimmedContent)
 
-        if memories.contains(where: { Self.normalizeForComparison($0.content) == normalizedCandidate }) {
+        if memories.contains(where: { MemoryTextRules.normalizeForComparison($0.content) == normalizedCandidate }) {
             logger.debug("Skipping duplicate memory observation")
             return
         }
@@ -149,20 +140,23 @@ actor OSKOMemoryManager: OSKOMemoryManaging {
         let memories = loadMemories()
         guard !memories.isEmpty else { return "" }
 
-        let normalizedQuery = Self.normalizeFolded(prompt)
-        let collapsedQuery = Self.collapseWords(normalizedQuery)
-        let queryTokens = Self.tokenize(normalizedQuery)
-        let isIdentityQuery = Self.identityPhrases.contains(where: {
-            Self.containsWholePhrase(collapsedQuery, phrase: $0)
-        }) || queryTokens.contains(where: { Self.identityQueryTerms.contains($0) })
+        let normalizedQuery = MemoryTextRules.normalizeFolded(prompt)
+        let collapsedQuery = MemoryTextRules.collapseWords(normalizedQuery)
+        let queryTokens = MemoryTextRules.tokenize(normalizedQuery)
+        // "¿Quién eres?" asks about OSKO, never about the user: no identity boost, no user facts.
+        if MemoryTextRules.isAssistantIdentityQuery(collapsedQuery: collapsedQuery) { return "" }
+        let isIdentityQuery = MemoryTextRules.identityPhrases.contains(where: {
+            MemoryTextRules.containsWholePhrase(collapsedQuery, phrase: $0)
+        }) || queryTokens.contains(where: { MemoryTextRules.identityQueryTerms.contains($0) })
+        let isNameQuery = queryTokens.contains(where: { MemoryTextRules.nameQueryTerms.contains($0) })
 
         var scoredObservations: [(observation: Observation, score: Int)] = []
 
         for obs in memories {
-            let normalizedContent = Self.normalizeFolded(obs.content)
-            let normalizedTags = obs.tags.map { Self.normalizeFolded($0) }
-            let contentTokens = Set(Self.tokenize(normalizedContent))
-            let tagTokens = Set(normalizedTags.flatMap { Self.tokenize($0) })
+            let normalizedContent = MemoryTextRules.normalizeFolded(obs.content)
+            let normalizedTags = obs.tags.map { MemoryTextRules.normalizeFolded($0) }
+            let contentTokens = Set(MemoryTextRules.tokenize(normalizedContent))
+            let tagTokens = Set(normalizedTags.flatMap { MemoryTextRules.tokenize($0) })
             var score = 0
 
             for token in queryTokens {
@@ -171,10 +165,18 @@ actor OSKOMemoryManager: OSKOMemoryManaging {
                 }
             }
 
-            if isIdentityQuery && Self.identityContentTerms.contains(where: {
+            if isIdentityQuery && MemoryTextRules.identityContentTerms.contains(where: {
                 contentTokens.contains($0) || tagTokens.contains($0)
             }) {
                 score += 5
+            }
+
+            // Name questions must surface the observation that actually states the name, ahead of
+            // generically "identity-ish" facts that merely share "usuario"/"oscar"/"gusta".
+            if (isNameQuery || isIdentityQuery) && MemoryTextRules.nameContentTerms.contains(where: {
+                contentTokens.contains($0) || tagTokens.contains($0)
+            }) {
+                score += isNameQuery ? 20 : 10
             }
 
             if score > 0 {
@@ -237,43 +239,5 @@ actor OSKOMemoryManager: OSKOMemoryManaging {
         } catch {
             logger.error("Failed to save memory store: \(error.localizedDescription, privacy: .public)")
         }
-    }
-
-    nonisolated private static func normalizeFolded(_ text: String) -> String {
-        text
-            .folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current)
-            .lowercased()
-    }
-
-    nonisolated private static func normalizeForComparison(_ text: String) -> String {
-        normalizeFolded(text)
-            .components(separatedBy: .whitespacesAndNewlines)
-            .filter { !$0.isEmpty }
-            .joined(separator: " ")
-            .trimmingCharacters(in: CharacterSet(charactersIn: ".,!?;:\"'¡¿“”‘’«»"))
-    }
-
-    nonisolated private static func collapseWords(_ normalizedText: String) -> String {
-        let separators = CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters)
-        return normalizedText
-            .components(separatedBy: separators)
-            .filter { !$0.isEmpty }
-            .joined(separator: " ")
-    }
-
-    nonisolated private static func containsWholePhrase(_ collapsedQuery: String, phrase: String) -> Bool {
-        guard !collapsedQuery.isEmpty else { return false }
-        return " \(collapsedQuery) ".contains(" \(phrase) ")
-    }
-
-    nonisolated private static func tokenize(_ normalizedText: String) -> [String] {
-        let separators = CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters)
-        var seen = Set<String>()
-        var tokens: [String] = []
-        for token in normalizedText.components(separatedBy: separators) {
-            guard token.count > 2, seen.insert(token).inserted else { continue }
-            tokens.append(token)
-        }
-        return tokens
     }
 }

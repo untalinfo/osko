@@ -1,0 +1,277 @@
+//
+//  MemoryContextComposer.swift
+//  OSKO
+//
+//  Turns retrieved memory rows into the SHORT, query-ordered fact list shown to the 3B model.
+//  A 3B model collapses (tag-only output, "I don't know", role confusion) when it is flooded with
+//  loosely related facts, so this stage drops junk, merges near-duplicates, orders by what the
+//  question is actually about and caps the list.
+//
+
+import Foundation
+
+nonisolated enum MemoryContextComposer {
+    /// Hard cap on facts shown to the model.
+    static let maxFacts = 6
+
+    struct Intent: Equatable {
+        var dislike = false
+        var like = false
+        var name = false
+        var identity = false
+        /// The user talks about themselves ("me", "mi", "I", "my"...).
+        var personal = false
+        /// "what do you know about me" style: show the profile.
+        var aboutMe = false
+        /// "¿me gusta la remolacha?" / "do I like X?": a yes/no question about ONE specific item.
+        var yesNoPreference = false
+        /// Content words of the question that name the item ("remolacha").
+        var itemTerms: [String] = []
+    }
+
+    /// Words that never name a specific item in a preference question.
+    private static let genericPreferenceWords: Set<String> = [
+        "gusta", "gustan", "gusto", "gustos", "gustaba", "agrada", "encanta", "encantan", "odio", "detesto", "prefiero",
+        "favorito", "favorita", "comida", "comidas", "alimento", "alimentos", "cosa", "cosas", "algo", "mucho", "nada",
+        "like", "likes", "love", "dislike", "hate", "food", "foods", "thing", "things", "favorite", "favourite",
+        "prefer", "really", "don", "dont", "does", "doesn",
+    ]
+
+    // MARK: Intent
+
+    static func intent(for prompt: String, isName: Bool, isIdentity: Bool) -> Intent {
+        let collapsed = MemoryTextRules.collapseWords(MemoryTextRules.normalizeFolded(prompt))
+        let words = Set(collapsed.split(separator: " ").map(String.init))
+        func has(_ phrases: [String]) -> Bool {
+            phrases.contains { MemoryTextRules.containsWholePhrase(collapsed, phrase: $0) }
+        }
+
+        var intent = Intent()
+        intent.name = isName
+        intent.identity = isIdentity
+        intent.personal = !words.isDisjoint(with: ["me", "mi", "mis", "mio", "mia", "yo", "soy", "i", "my", "mine", "myself"])
+        intent.dislike = has([
+            "no me gusta", "no me gustan", "no me gustaba", "odio", "detesto", "no soporto", "no me agrada",
+            "i dislike", "i hate", "i don t like", "i do not like", "i dont like", "don t i like", "do i dislike",
+            "do i hate", "do i not like", "dont like", "dislike",
+        ]) || words.contains("dislike") || words.contains("dislikes") || words.contains("odio")
+        if !intent.dislike {
+            intent.like = has([
+                "me gusta", "me gustan", "me encanta", "me encantan", "mi favorito", "mi favorita", "prefiero",
+                "i like", "i love", "do i like", "do i love", "my favorite", "my favourite", "i prefer",
+            ])
+        }
+        if intent.like || intent.dislike {
+            let terms = collapsed.split(separator: " ").map(String.init).filter {
+                $0.count >= 4 && !MemoryQueryBuilder.stopwords.contains($0) && !genericPreferenceWords.contains($0)
+            }
+            intent.itemTerms = terms
+            intent.yesNoPreference = !terms.isEmpty && MemoryExtractionPreFilter.isQuestionMessage(prompt)
+        }
+        intent.aboutMe = has([
+            "sobre mi", "de mi", "acerca de mi", "sabes de mi", "que sabes", "que recuerdas",
+            "about me", "know about me", "remember about me", "tell me about myself", "what do you know",
+        ])
+        return intent
+    }
+
+    /// The user asks the assistant to recall something about himself ("¿a qué me dedico?", "where do I live?").
+    /// Small talk and general questions are NOT recall questions.
+    static func isRecallQuestion(_ prompt: String) -> Bool {
+        let intent = intent(for: prompt, isName: false, isIdentity: false)
+        if intent.dislike || intent.like || intent.aboutMe { return true }
+        let collapsed = MemoryTextRules.collapseWords(MemoryTextRules.normalizeFolded(prompt))
+        let words = Set(collapsed.split(separator: " ").map(String.init))
+        let nameAsk = !words.isDisjoint(with: ["llamo", "nombre", "name"]) && intent.personal
+        let selfRecall = !words.isDisjoint(with: ["dedico", "vivo", "trabajo", "estudio", "naci", "tengo", "work", "live", "age", "old"])
+        let isQuestion = prompt.contains("?") || prompt.contains("¿")
+            || !words.isDisjoint(with: ["que", "cual", "donde", "cuando", "cuantos", "quien", "what", "where", "who", "when", "how"])
+        return (intent.personal || selfRecall) && isQuestion && (nameAsk || selfRecall)
+    }
+
+    // MARK: Second-person rendering
+
+    private static let secondPersonRules: [(pattern: String, template: String)] = [
+        (#"^(?:el usuario|oscar) se llama (.+)$"#, "Te llamas $1"),
+        (#"^(?:al usuario|a oscar) no le (gusta|gustan|agrada|agradan|encanta|encantan) (.+)$"#, "No te $1 $2"),
+        (#"^(?:al usuario|a oscar) le (gusta|gustan|encanta|encantan|agrada|agradan) (.+)$"#, "Te $1 $2"),
+        (#"^(?:el usuario|oscar) odia (.+)$"#, "Odias $1"),
+        (#"^(?:el usuario|oscar) vive en (.+)$"#, "Vives en $1"),
+        (#"^(?:el usuario|oscar) trabaja (.+)$"#, "Trabajas $1"),
+        (#"^(?:el usuario|oscar) estudia (.+)$"#, "Estudias $1"),
+        (#"^(?:el usuario|oscar) prefiere (.+)$"#, "Prefieres $1"),
+        (#"^(?:el usuario|oscar) tiene (.+)$"#, "Tienes $1"),
+        (#"^(?:el usuario|oscar) es (.+)$"#, "Eres $1"),
+    ]
+
+    /// Rewrites well-known third-person fact shapes to the second person ("El usuario se llama Oscar." ->
+    /// "Te llamas Oscar."). A 3B model answers "¿cómo me llamo?" correctly when the fact already addresses the
+    /// user; unknown shapes are returned unchanged.
+    static func secondPerson(_ fact: String) -> String {
+        let trimmed = fact.trimmingCharacters(in: .whitespacesAndNewlines)
+        for rule in secondPersonRules {
+            guard let regex = try? NSRegularExpression(pattern: rule.pattern, options: [.caseInsensitive]) else { continue }
+            let range = NSRange(trimmed.startIndex..., in: trimmed)
+            if regex.firstMatch(in: trimmed, options: [], range: range) != nil {
+                return regex.stringByReplacingMatches(in: trimmed, options: [], range: range, withTemplate: rule.template)
+            }
+        }
+        return trimmed
+    }
+
+    /// Yes/no question about one item ("¿me gusta la remolacha?", "do I like X?").
+    static func isYesNoPreferenceQuestion(_ prompt: String) -> Bool {
+        intent(for: prompt, isName: false, isIdentity: false).yesNoPreference
+    }
+
+    private static func foldedReply(_ reply: String) -> String {
+        MemoryTextRules.collapseWords(MemoryTextRules.normalizeFolded(CharacterEngine.parseResponse(reply).cleanText))
+    }
+
+    /// Does a yes/no reply agree with the polarity of the stored preference? A dislike answered with "sí / te gusta"
+    /// (or a like answered with "no / no te gusta") is a contradiction; an answer with neither is also rejected.
+    static func reply(_ reply: String, agreesWithPolarityOf fact: String) -> Bool {
+        let text = foldedReply(reply)
+        let words = text.split(separator: " ").map(String.init)
+        guard let first = words.first else { return false }
+        let evasive = ["no hay datos", "no hay informacion", "no tengo", "no se ", "no sabes", "no hay nada", "i don t know", "no data"]
+            .contains { text.contains($0) }
+        if evasive && !(text.contains("no te gust") || text.contains("no le gust")) { return false }
+        let saysNo = first == "no" || text.contains("no te gust") || text.contains("no le gust") || text.contains("no es de tu agrado")
+            || text.contains("don t like") || text.contains("do not like") || text.contains("you dislike")
+        let saysYes = ["si", "yes", "claro", "efectivamente"].contains(first)
+            || ((text.contains("te gusta") || text.contains("te gustan") || text.contains("te encanta") || text.contains("you like")) && !saysNo)
+        if isNegativePreference(fact) { return saysNo && !saysYes }
+        if isPositivePreference(fact) { return saysYes && !saysNo }
+        return true
+    }
+
+    /// The question is answered by restating one stored fact (name, a like/dislike, a recall question).
+    static func isDirectFactQuestion(_ prompt: String) -> Bool {
+        let query = MemoryQueryBuilder.build(prompt: prompt)
+        let intent = intent(for: prompt, isName: query.isName, isIdentity: query.isIdentity)
+        return intent.name || intent.dislike || intent.like || isRecallQuestion(prompt)
+    }
+
+    /// Words that carry the payload of a fact (not subject/verb scaffolding): folded, >= 5 letters.
+    static func keyTerms(of fact: String) -> Set<String> {
+        let scaffolding: Set<String> = ["usuario", "gusta", "gustan", "llama", "llamas", "llamo", "agrada", "encanta",
+                                        "prefiere", "prefieres", "vive", "vives", "trabaja", "trabajas", "estudia"]
+        let words = MemoryTextRules.collapseWords(MemoryTextRules.normalizeFolded(fact)).split(separator: " ").map(String.init)
+        return Set(words.filter { $0.count >= 5 && !scaffolding.contains($0) })
+    }
+
+    /// True when `reply` mentions the payload of at least one fact (prefix match tolerates plurals/typos),
+    /// or when no fact has a checkable payload.
+    static func reply(_ reply: String, echoesAnyOf facts: [String]) -> Bool {
+        let text = MemoryTextRules.normalizeFolded(CharacterEngine.parseResponse(reply).cleanText)
+        let terms = facts.flatMap { keyTerms(of: $0) }
+        guard !terms.isEmpty else { return true }
+        return terms.contains { text.contains(String($0.prefix(max(5, $0.count - 2)))) }
+    }
+
+    // MARK: Fact classification
+
+    /// Subject-free canonical form used for junk detection and near-duplicate merging.
+    static func canonical(_ content: String) -> String {
+        var text = " " + MemoryTextRules.collapseWords(MemoryTextRules.normalizeFolded(content)) + " "
+        for subject in [" al usuario ", " del usuario ", " el usuario ", " the user s ", " the user ", " a oscar ", " de oscar ", " oscar "] {
+            text = text.replacingOccurrences(of: subject, with: " ")
+        }
+        return text.trimmingCharacters(in: .whitespaces)
+    }
+
+    /// Tautologies and non-facts that only add noise ("El usuario es un usuario humano", "es hombre").
+    static func isJunk(_ content: String) -> Bool {
+        let canon = canonical(content)
+        if canon.isEmpty || canon.split(separator: " ").count < 2 { return true }
+        let junkPhrases = [
+            "es un usuario", "es una persona", "es humano", "es un humano", "es un ser humano", "es hombre",
+            "es mujer", "is a user", "is a human", "is a person", "is human",
+        ]
+        return junkPhrases.contains { canon == $0 || canon.hasPrefix($0 + " ") || canon.hasSuffix(" " + $0) || canon.contains(" " + $0 + " ") }
+    }
+
+    static func isNegativePreference(_ content: String) -> Bool {
+        let folded = MemoryTextRules.collapseWords(MemoryTextRules.normalizeFolded(content))
+        return ["no le gusta", "no le gustan", "no le agrada", "odia", "detesta", "no soporta", "no le gustaba",
+                "does not like", "doesn t like", "dislikes", "hates", "don t like", "do not like"]
+            .contains { folded.contains($0) }
+    }
+
+    static func isPositivePreference(_ content: String) -> Bool {
+        guard !isNegativePreference(content) else { return false }
+        let folded = MemoryTextRules.collapseWords(MemoryTextRules.normalizeFolded(content))
+        return ["le gusta", "le gustan", "le encanta", "le encantan", "ama ", "adora", "prefiere", "es fan de",
+                " likes ", " loves ", " prefers ", "favorite", "favourite", "enjoys"]
+            .contains { (" " + folded + " ").contains($0) }
+    }
+
+    static func isNameFact(_ content: String) -> Bool {
+        let tokens = Set(MemoryTextRules.tokenize(MemoryTextRules.normalizeFolded(content)))
+        return !tokens.isDisjoint(with: MemoryTextRules.nameContentTerms)
+    }
+
+    /// Same fact modulo subject wording or a one-character typo ("remolacha" / "remolacga").
+    static func isNearDuplicate(_ a: String, _ b: String) -> Bool {
+        let x = canonical(a), y = canonical(b)
+        if x == y { return true }
+        // Typo twin: identical word by word except ONE long (>= 6 chars) word that is one edit away
+        // ("remolacha" / "remolacga"). Short words and numbers ("numero 1" / "numero 2") are never merged.
+        let xs = x.split(separator: " ").map(String.init), ys = y.split(separator: " ").map(String.init)
+        guard xs.count == ys.count else { return false }
+        let diffs = zip(xs, ys).filter { $0 != $1 }
+        guard diffs.count == 1, let (a, b) = diffs.first else { return false }
+        return a.count >= 6 && b.count >= 6 && SQLiteMemoryStore.withinEditDistanceOne(a, b)
+    }
+
+    // MARK: Compose
+
+    /// - Parameters:
+    ///   - ranked: FTS-matched facts, best first (may include profile facts).
+    ///   - profile: always-on profile facts, newest first.
+    static func compose(prompt: String, intent: Intent, ranked: [String], profile: [String]) -> [String] {
+        func clean(_ facts: [String]) -> [String] {
+            var out: [String] = []
+            for fact in facts where !isJunk(fact) && !out.contains(where: { isNearDuplicate($0, fact) }) {
+                out.append(fact)
+            }
+            return out
+        }
+        let rankedFacts = clean(ranked)
+        let profileFacts = clean(profile)
+        var pool = clean(profileFacts + rankedFacts)
+
+        if intent.yesNoPreference {
+            // A yes/no question about one item: the stored preference for THAT item, whatever its polarity,
+            // goes first (and alone); without one the honest answer is "I don't know".
+            let matches = pool.filter { fact in
+                let folded = MemoryTextRules.collapseWords(MemoryTextRules.normalizeFolded(fact))
+                return (isNegativePreference(fact) || isPositivePreference(fact))
+                    && intent.itemTerms.contains { folded.contains(String($0.prefix(max(4, $0.count - 2)))) }
+            }
+            return Array(matches.prefix(2))
+        }
+        if intent.dislike {
+            // Only dislikes answer a dislike question; showing likes makes a 3B model answer wrongly.
+            return Array(pool.filter(isNegativePreference).prefix(maxFacts))
+        }
+        if intent.like {
+            return Array(pool.filter(isPositivePreference).prefix(maxFacts))
+        }
+        if intent.name {
+            let names = pool.filter(isNameFact)
+            if !names.isEmpty { return Array(names.prefix(1)) }
+        }
+        if intent.identity || intent.aboutMe {
+            // Profile first (names before the rest), then whatever else matched.
+            let names = pool.filter(isNameFact)
+            pool = names + pool.filter { !isNameFact($0) }
+            return Array(pool.prefix(maxFacts))
+        }
+
+        // Generic: only facts that actually matched the question. Profile facts that did not match are
+        // NOT injected for unrelated chatter (they get regurgitated).
+        return Array(rankedFacts.prefix(intent.personal ? maxFacts : SQLiteMemoryStore.maxRetrievedItems))
+    }
+}

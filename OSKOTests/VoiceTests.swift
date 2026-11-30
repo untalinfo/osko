@@ -359,7 +359,7 @@ struct VoiceTests {
         #expect(!recognizer.isListening)
         #expect(!synth.isSpeaking)
 
-        // verify NSSpeechSynthesizer super-compact to compact voice resolution
+        // Verify NSSpeechSynthesizer super-compact to compact voice resolution
         if let sampleConfig = OSKOVocalProfile.utteranceConfiguration(
             for: "Hola Oscar",
             vocalState: .organic,
@@ -372,11 +372,99 @@ struct VoiceTests {
                 ),
             ]
         ) {
-            let resolvedNSVoice = OSKOVocalProfile.resolveNSSpeechVoiceName(
+            let resolvedNSVoice = OSKOVocalProfile.resolveNSSpeechVoiceIdentifier(
                 for: sampleConfig,
                 availableVoiceRawValues: ["com.apple.voice.compact.es-MX.Paulina"]
             )
-            #expect(resolvedNSVoice?.rawValue == "com.apple.voice.compact.es-MX.Paulina")
+            #expect(resolvedNSVoice == "com.apple.voice.compact.es-MX.Paulina")
         }
+    }
+
+    @Test("Out-of-process /usr/bin/say voice name resolution, distinct WPM rates, and playback lifecycle")
+    @MainActor
+    func sayBackendVoiceResolutionAndPlaybackLifecycle() throws {
+        final class MockPlaybackBackend: OSKOSpeechPlaybackBackend {
+            var isSpeaking: Bool = false
+            var onDidFinishSpeaking: (@MainActor () -> Void)?
+            var calls: [(text: String, voiceName: String, wpm: Int)] = []
+            var stopCount = 0
+            var shouldFailStart = false
+
+            func speak(text: String, voiceName: String, wordsPerMinute: Int) -> Bool {
+                calls.append((text, voiceName, wordsPerMinute))
+                if shouldFailStart {
+                    isSpeaking = false
+                    return false
+                }
+                isSpeaking = true
+                return true
+            }
+
+            func stop() {
+                stopCount += 1
+                isSpeaking = false
+            }
+
+            func simulateFinish() {
+                isSpeaking = false
+                onDidFinishSpeaking?()
+            }
+        }
+
+        // All 4 vocal states have distinct WPM rates
+        let wpms = Set(OSKOVocalState.allCases.map { Int(OSKOVocalProfile.wordsPerMinute(for: $0).rounded()) })
+        #expect(wpms.count == 4)
+
+        // Voice name resolution for Spanish and English (including super-compact and Monica -> Mónica)
+        let esConfig = try #require(OSKOVocalProfile.utteranceConfiguration(for: "Hola Oscar", vocalState: .organic))
+        #expect(OSKOVocalProfile.resolveSayVoiceName(for: esConfig) == "Paulina")
+
+        let enConfig = try #require(OSKOVocalProfile.utteranceConfiguration(for: "Hello Oscar", vocalState: .spark))
+        #expect(OSKOVocalProfile.resolveSayVoiceName(for: enConfig) == "Samantha")
+
+        let monicaConfig = try #require(
+            OSKOVocalProfile.utteranceConfiguration(
+                for: "Hola Oscar",
+                vocalState: .deep,
+                availableVoices: [
+                    OSKOVoiceDescriptor(identifier: "com.apple.voice.super-compact.es-ES.Monica", name: "Mónica", language: "es-ES")
+                ]
+            )
+        )
+        #expect(OSKOVocalProfile.resolveSayVoiceName(for: monicaConfig) == "Mónica")
+
+        // Playback lifecycle, interruption, and completion callback
+        let backend = MockPlaybackBackend()
+        let synthesizer = OSKOVoiceSynthesizer(enableAudioPlayback: true, speechBackend: backend)
+
+        _ = synthesizer.speak(text: "Hola Oscar [EMOTION:enthusiasm]", emotion: .enthusiasm)
+        #expect(synthesizer.isSpeaking)
+        #expect(backend.calls.count == 1)
+        #expect(backend.calls[0].text == "Hola Oscar")
+        #expect(backend.calls[0].voiceName == "Paulina")
+        #expect(backend.calls[0].wpm == Int(OSKOVocalProfile.wordsPerMinute(for: .spark).rounded()))
+
+        // Natural completion resets isSpeaking
+        backend.simulateFinish()
+        #expect(!synthesizer.isSpeaking)
+
+        // Interrupting active speech calls stop before starting the new utterance
+        _ = synthesizer.speak(text: "Wait, let's check this", emotion: .concentration)
+        #expect(synthesizer.isSpeaking)
+        #expect(backend.calls.last?.voiceName == "Samantha")
+        #expect(backend.calls.last?.wpm == Int(OSKOVocalProfile.wordsPerMinute(for: .deep).rounded()))
+
+        let previousStops = backend.stopCount
+        _ = synthesizer.speak(text: "Quick pivot", emotion: .mischief)
+        #expect(backend.stopCount > previousStops)
+        #expect(synthesizer.isSpeaking)
+
+        synthesizer.stopSpeaking()
+        #expect(!synthesizer.isSpeaking)
+
+        // Failed backend start resets isSpeaking to false
+        backend.shouldFailStart = true
+        _ = synthesizer.speak(text: "Hola Oscar", emotion: .idle)
+        #expect(!synthesizer.isSpeaking)
     }
 }

@@ -15,7 +15,13 @@ final class OSKOAppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
 
-        let vm = OSKOViewModel()
+        // Hosted unit tests launch this app; never let them touch the user's real memory store.
+        let isHostedTestRun = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+        let vm = isHostedTestRun
+            ? OSKOViewModel(memoryManager: SQLiteMemoryStore(
+                directory: FileManager.default.temporaryDirectory
+                    .appendingPathComponent("OSKOHostedTests-\(UUID().uuidString)", isDirectory: true)))
+            : OSKOViewModel()
         let controller = OSKOPanelController(viewModel: vm)
         self.viewModel = vm
         self.panelController = controller

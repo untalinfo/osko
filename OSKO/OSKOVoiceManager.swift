@@ -49,6 +49,21 @@ nonisolated struct OSKOUtteranceConfiguration: Sendable, Equatable {
 
 /// Pure vocal state & bilingual language resolver conforming to Character Bible §3 & §6.
 nonisolated enum OSKOVocalProfile {
+    /// Static default supported speech recognition locales so startup never triggers `SFSpeechRecognizer.supportedLocales()`
+    /// (`UAFCommonUtilities` / `AFLocalization` warnings).
+    static let defaultSupportedSpeechLocales: [String] = [
+        "es-CO", "es-419", "es-MX", "es-US", "es-CL", "es-ES",
+        "en-US", "en-GB", "en-CA", "en-AU",
+    ]
+
+    /// Default bilingual voice catalog derived without triggering `AVSpeechSynthesisVoice.speechVoices()` on every utterance.
+    static let defaultHostVoices: [OSKOVoiceDescriptor] = [
+        OSKOVoiceDescriptor(identifier: "com.apple.voice.compact.es-MX.Paulina", name: "Paulina", language: "es-MX", qualityRawValue: 2),
+        OSKOVoiceDescriptor(identifier: "com.apple.voice.compact.es-ES.Monica", name: "Mónica", language: "es-ES", qualityRawValue: 1),
+        OSKOVoiceDescriptor(identifier: "com.apple.voice.compact.en-US.Samantha", name: "Samantha", language: "en-US", qualityRawValue: 2),
+        OSKOVoiceDescriptor(identifier: "com.apple.voice.compact.en-GB.Daniel", name: "Daniel", language: "en-GB", qualityRawValue: 1),
+    ]
+
     /// Maps an `OSKOEmotion` to one of the 4 Character Bible §6 vocal states.
     static func vocalState(for emotion: OSKOEmotion) -> OSKOVocalState {
         emotion.vocalState
@@ -61,11 +76,8 @@ nonisolated enum OSKOVocalProfile {
 
     /// Returns available host speech voices filtered by language prefixes (`es`, `en`).
     static func availableHostVoices(prefixes: [String] = ["es", "en"]) -> [OSKOVoiceDescriptor] {
-        AVSpeechSynthesisVoice.speechVoices().compactMap { voice in
-            guard prefixes.contains(where: { voice.language.lowercased().hasPrefix($0.lowercased()) }) else {
-                return nil
-            }
-            return OSKOVoiceDescriptor(voice: voice)
+        defaultHostVoices.filter { voice in
+            prefixes.contains { voice.language.lowercased().hasPrefix($0.lowercased()) }
         }
     }
 
@@ -284,12 +296,13 @@ nonisolated enum OSKOVocalProfile {
         return utterance
     }
 
-    /// Resolves the best available `NSSpeechSynthesizer.VoiceName` for `config`, mapping `super-compact`
-    /// identifiers to working `compact` voices so macOS outputs reliable audio without `AUCrashHandler` / `-10877` errors.
-    static func resolveNSSpeechVoiceName(
+    /// Resolves the best available `NSSpeechSynthesizer` voice identifier for `config`, mapping `super-compact`
+    /// identifiers to working `compact` voices without calling `NSSpeechSynthesizer.availableVoices`
+    /// (which otherwise triggers 130+ synchronous XPC calls across all system voices).
+    static func resolveNSSpeechVoiceIdentifier(
         for config: OSKOUtteranceConfiguration,
-        availableVoiceRawValues: [String] = NSSpeechSynthesizer.availableVoices.map(\.rawValue)
-    ) -> NSSpeechSynthesizer.VoiceName? {
+        availableVoiceRawValues: [String] = defaultHostVoices.map(\.identifier)
+    ) -> String? {
         let availableSet = Set(availableVoiceRawValues)
 
         if let id = config.voiceIdentifier {
@@ -298,10 +311,10 @@ nonisolated enum OSKOVocalProfile {
                 with: "com.apple.voice.compact."
             )
             if availableSet.contains(compactCandidate) {
-                return NSSpeechSynthesizer.VoiceName(rawValue: compactCandidate)
+                return compactCandidate
             }
             if availableSet.contains(id) {
-                return NSSpeechSynthesizer.VoiceName(rawValue: id)
+                return id
             }
         }
 
@@ -311,12 +324,12 @@ nonisolated enum OSKOVocalProfile {
                 "com.apple.voice.compact.es-ES.Monica",
             ]
             for candidate in spanishPreferred where availableSet.contains(candidate) {
-                return NSSpeechSynthesizer.VoiceName(rawValue: candidate)
+                return candidate
             }
             if let anySpanish = availableVoiceRawValues.first(where: {
                 $0.contains(".es-") && !$0.hasPrefix("com.apple.speech.synthesis.voice.")
             }) {
-                return NSSpeechSynthesizer.VoiceName(rawValue: anySpanish)
+                return anySpanish
             }
         } else {
             let englishPreferred = [
@@ -325,22 +338,44 @@ nonisolated enum OSKOVocalProfile {
                 "com.apple.voice.compact.en-AU.Karen",
             ]
             for candidate in englishPreferred where availableSet.contains(candidate) {
-                return NSSpeechSynthesizer.VoiceName(rawValue: candidate)
+                return candidate
             }
             if let anyEnglish = availableVoiceRawValues.first(where: {
                 $0.contains(".en-") && !$0.hasPrefix("com.apple.speech.synthesis.voice.")
             }) {
-                return NSSpeechSynthesizer.VoiceName(rawValue: anyEnglish)
+                return anyEnglish
             }
         }
 
-        return NSSpeechSynthesizer.defaultVoice
+        return "com.apple.voice.compact.en-US.Samantha"
+    }
+
+    /// Resolves the macOS `/usr/bin/say` voice name (`Paulina`, `Mónica`, `Samantha`, `Daniel`) for `config`.
+    static func resolveSayVoiceName(for config: OSKOUtteranceConfiguration) -> String {
+        if let id = config.voiceIdentifier {
+            let normalizedID = id.replacingOccurrences(
+                of: "com.apple.voice.super-compact.",
+                with: "com.apple.voice.compact."
+            )
+            if let matched = defaultHostVoices.first(where: {
+                $0.identifier == normalizedID || $0.identifier == id
+            }) {
+                return matched.name
+            }
+            if let tail = normalizedID.split(separator: ".").last.map(String.init), !tail.isEmpty {
+                if tail.caseInsensitiveCompare("Monica") == .orderedSame {
+                    return "Mónica"
+                }
+                return tail
+            }
+        }
+        return config.languagePrefix.lowercased().hasPrefix("es") ? "Paulina" : "Samantha"
     }
 
     /// Resolves the best supported `SFSpeechRecognizer` locale identifier for Spanish or English.
     static func resolveSupportedSpeechLocale(
         preferredLocaleIdentifier: String,
-        supportedLocaleIdentifiers: [String] = SFSpeechRecognizer.supportedLocales().map(\.identifier).sorted()
+        supportedLocaleIdentifiers: [String] = defaultSupportedSpeechLocales
     ) -> String {
         if let exact = supportedLocaleIdentifiers.first(where: {
             $0.caseInsensitiveCompare(preferredLocaleIdentifier) == .orderedSame
@@ -386,6 +421,113 @@ nonisolated enum OSKOVocalProfile {
     }
 }
 
+// MARK: - Out-of-Process Speech Playback Backend (/usr/bin/say)
+
+@MainActor
+protocol OSKOSpeechPlaybackBackend: AnyObject {
+    var isSpeaking: Bool { get }
+    var onDidFinishSpeaking: (@MainActor () -> Void)? { get set }
+    func speak(text: String, voiceName: String, wordsPerMinute: Int) -> Bool
+    func stop()
+}
+
+/// Thread-safe holder for the active `/usr/bin/say` child process so `deinit` can terminate
+/// it safely outside `@MainActor` isolation.
+nonisolated private final class ActiveProcessBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var process: Process?
+
+    var isRunning: Bool {
+        lock.withLock { process?.isRunning == true }
+    }
+
+    func store(_ newProcess: Process) {
+        lock.withLock { process = newProcess }
+    }
+
+    func clearIfMatching(_ target: Process) {
+        lock.withLock {
+            if process === target {
+                process = nil
+            }
+        }
+    }
+
+    func terminateAndClear() {
+        let existing: Process? = lock.withLock {
+            let current = process
+            process = nil
+            return current
+        }
+        guard let existing else { return }
+        existing.terminationHandler = nil
+        if existing.isRunning {
+            existing.terminate()
+        }
+    }
+}
+
+/// Runs macOS `/usr/bin/say` out-of-process so TTS playback never triggers in-process
+/// `SpeechSynthesis`/`SiriTTS` synchronous XPC (`unsafeForcedSync`), `UAFCommonUtilities`,
+/// `AFLocalization`, `AddInstanceForFactory`, `AUCrashHandler`, or CoreAudio underflow logs.
+@MainActor
+private final class SystemSaySpeechBackend: OSKOSpeechPlaybackBackend {
+    private let logger = Logger(subsystem: "com.infodev.OSKO", category: "VoiceSynthesizer")
+    private let activeProcess = ActiveProcessBox()
+    private var activeGeneration: UInt64 = 0
+    var onDidFinishSpeaking: (@MainActor () -> Void)?
+
+    var isSpeaking: Bool {
+        activeProcess.isRunning
+    }
+
+    deinit {
+        activeProcess.terminateAndClear()
+    }
+
+    func speak(text: String, voiceName: String, wordsPerMinute: Int) -> Bool {
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return false
+        }
+
+        stop()
+
+        activeGeneration &+= 1
+        let generation = activeGeneration
+
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/say")
+        process.arguments = ["-v", voiceName, "-r", "\(wordsPerMinute)", "--", text]
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        process.terminationHandler = { [weak self] finishedProcess in
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self, self.activeGeneration == generation else { return }
+                    self.activeProcess.clearIfMatching(finishedProcess)
+                    self.onDidFinishSpeaking?()
+                }
+            }
+        }
+
+        do {
+            try process.run()
+            activeProcess.store(process)
+            return true
+        } catch {
+            logger.error("Failed to launch /usr/bin/say: \(error.localizedDescription, privacy: .public)")
+            activeProcess.terminateAndClear()
+            return false
+        }
+    }
+
+    func stop() {
+        activeGeneration &+= 1
+        activeProcess.terminateAndClear()
+    }
+}
+
 // MARK: - TTS Protocol & Implementation
 
 @MainActor
@@ -398,17 +540,35 @@ protocol OSKOVoiceSynthesizing: AnyObject {
     func stopSpeaking()
 }
 
-final class OSKOVoiceSynthesizer: NSObject, ObservableObject, OSKOVoiceSynthesizing, NSSpeechSynthesizerDelegate {
+final class OSKOVoiceSynthesizer: NSObject, ObservableObject, OSKOVoiceSynthesizing {
     @Published private(set) var isSpeaking: Bool = false
     @Published private(set) var lastConfiguration: OSKOUtteranceConfiguration?
 
-    private let nsSynthesizer = NSSpeechSynthesizer()
+    private var speechBackend: (any OSKOSpeechPlaybackBackend)?
     private let enableAudioPlayback: Bool
 
-    init(enableAudioPlayback: Bool = true) {
+    init(
+        enableAudioPlayback: Bool = true,
+        speechBackend: (any OSKOSpeechPlaybackBackend)? = nil
+    ) {
         self.enableAudioPlayback = enableAudioPlayback
+        self.speechBackend = speechBackend
         super.init()
-        nsSynthesizer.delegate = self
+        self.speechBackend?.onDidFinishSpeaking = { [weak self] in
+            self?.isSpeaking = false
+        }
+    }
+
+    private func ensureBackend() -> any OSKOSpeechPlaybackBackend {
+        if let existing = speechBackend {
+            return existing
+        }
+        let backend = SystemSaySpeechBackend()
+        backend.onDidFinishSpeaking = { [weak self] in
+            self?.isSpeaking = false
+        }
+        speechBackend = backend
+        return backend
     }
 
     @discardableResult
@@ -425,21 +585,22 @@ final class OSKOVoiceSynthesizer: NSObject, ObservableObject, OSKOVoiceSynthesiz
             return nil
         }
 
-        if nsSynthesizer.isSpeaking || isSpeaking {
+        if (speechBackend?.isSpeaking == true) || isSpeaking {
             stopSpeaking()
         }
 
         lastConfiguration = config
-        _ = OSKOVocalProfile.makeAVSpeechUtterance(from: config)
         isSpeaking = true
 
         if enableAudioPlayback {
-            if let voiceName = OSKOVocalProfile.resolveNSSpeechVoiceName(for: config) {
-                _ = nsSynthesizer.setVoice(voiceName)
-            }
-            nsSynthesizer.rate = OSKOVocalProfile.wordsPerMinute(for: config.vocalState)
-            nsSynthesizer.volume = config.volume
-            let started = nsSynthesizer.startSpeaking(config.cleanText)
+            let backend = ensureBackend()
+            let voiceName = OSKOVocalProfile.resolveSayVoiceName(for: config)
+            let wpm = Int(OSKOVocalProfile.wordsPerMinute(for: config.vocalState).rounded())
+            let started = backend.speak(
+                text: config.cleanText,
+                voiceName: voiceName,
+                wordsPerMinute: wpm
+            )
             if !started {
                 isSpeaking = false
             }
@@ -448,16 +609,8 @@ final class OSKOVoiceSynthesizer: NSObject, ObservableObject, OSKOVoiceSynthesiz
     }
 
     func stopSpeaking() {
-        if nsSynthesizer.isSpeaking {
-            nsSynthesizer.stopSpeaking()
-        }
+        speechBackend?.stop()
         isSpeaking = false
-    }
-
-    nonisolated func speechSynthesizer(_ sender: NSSpeechSynthesizer, didFinishSpeaking finishedSpeaking: Bool) {
-        Task { @MainActor [weak self] in
-            self?.isSpeaking = false
-        }
     }
 }
 
@@ -600,25 +753,27 @@ final class LiveAudioCaptureDriver: OSKOAudioCaptureControlling {
                 }
             },
             onError: { [weak self] in
+                let weakSelf = self
                 Task { @MainActor in
-                    self?.stopCapture()
+                    weakSelf?.stopCapture()
                 }
             }
         )
     }
 
     func stopCapture() {
+        recognitionRequest?.endAudio()
+        recognitionTask?.cancel()
+
         if let engine = audioEngine {
-            if engine.isRunning {
-                engine.stop()
-            }
             if isTapInstalled {
                 engine.inputNode.removeTap(onBus: 0)
                 isTapInstalled = false
             }
+            if engine.isRunning {
+                engine.stop()
+            }
         }
-        recognitionRequest?.endAudio()
-        recognitionTask?.cancel()
 
         audioEngine = nil
         recognitionRequest = nil
@@ -633,6 +788,11 @@ final class LiveAudioCaptureDriver: OSKOAudioCaptureControlling {
         request: SFSpeechAudioBufferRecognitionRequest
     ) {
         inputNode.installTap(onBus: 0, bufferSize: 4096, format: nil) { buffer, _ in
+            guard buffer.frameLength > 0,
+                  buffer.audioBufferList.pointee.mNumberBuffers > 0,
+                  buffer.audioBufferList.pointee.mBuffers.mDataByteSize > 0 else {
+                return
+            }
             request.append(buffer)
         }
     }
@@ -691,7 +851,7 @@ final class OSKOSpeechRecognizer: ObservableObject, OSKOSpeechRecognizing {
 
     init(
         preferredLocaleIdentifier: String = Locale.current.identifier,
-        supportedLocales: [String] = SFSpeechRecognizer.supportedLocales().map(\.identifier).sorted(),
+        supportedLocales: [String] = OSKOVocalProfile.defaultSupportedSpeechLocales,
         permissionProvider: (any OSKOSpeechPermissionProviding)? = nil,
         captureDriver: (any OSKOAudioCaptureControlling)? = nil,
         autoActivateOnExpand: Bool = true,
