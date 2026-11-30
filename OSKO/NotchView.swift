@@ -6,11 +6,62 @@
 import Foundation
 import SwiftUI
 
-struct NotchView: View {
+/// Isolated floating body view so its subtle motion `@State` never triggers re-evaluation of the chat `ScrollView` or `TextField`.
+private struct OSKOFloatingBodyView: View {
     @ObservedObject var viewModel: OSKOViewModel
     @State private var floatStartTime = Date().timeIntervalSinceReferenceDate
     @State private var floatOffset: CGSize = .zero
     @State private var floatTiltDegrees: Double = 0.0
+
+    var body: some View {
+        ZStack {
+            Image("OSKOGlassBody")
+                .resizable()
+                .aspectRatio(contentMode: .fit)
+
+            OSKOEyesView(viewModel: viewModel)
+
+            if !viewModel.isModelLoaded && viewModel.modelError == nil {
+                Circle()
+                    .fill(Color.oskoSilver.opacity(0.75))
+                    .frame(width: 3.5, height: 3.5)
+                    .offset(x: 15, y: 12)
+                    .accessibilityLabel("Cargando modelo")
+            }
+        }
+        .frame(
+            width: OSKOPanelLayout.collapsedBodySize.width,
+            height: OSKOPanelLayout.collapsedBodySize.height
+        )
+        .contentShape(Ellipse())
+        .rotationEffect(.degrees(floatTiltDegrees))
+        .offset(floatOffset)
+        .onTapGesture {
+            withAnimation(.spring(response: 0.30, dampingFraction: 0.85)) {
+                viewModel.togglePanelExpanded()
+            }
+        }
+        .task {
+            while !Task.isCancelled {
+                if !viewModel.isThinking {
+                    let elapsed = Date().timeIntervalSinceReferenceDate - floatStartTime
+                    let pose = OSKOGazeMath.floatingPose(
+                        at: elapsed,
+                        emotion: viewModel.currentEmotion,
+                        isThinking: false
+                    )
+                    floatOffset = pose.offset
+                    floatTiltDegrees = pose.tiltDegrees
+                }
+                try? await Task.sleep(for: .milliseconds(120))
+            }
+        }
+    }
+}
+
+struct NotchView: View {
+    @ObservedObject var viewModel: OSKOViewModel
+    @State private var scrollTask: Task<Void, Never>?
 
     private var canSend: Bool {
         viewModel.isModelLoaded
@@ -18,44 +69,27 @@ struct NotchView: View {
             && !viewModel.userInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
+    /// Coalesces scroll requests: streaming tokens and message appends can fire several `onChange`
+    /// actions inside one frame, so only the last request per ~frame performs the scroll.
+    private func scheduleScrollToBottom(_ proxy: ScrollViewProxy) {
+        scrollTask?.cancel()
+        scrollTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(16))
+            guard !Task.isCancelled, let lastID = viewModel.chatHistory.last?.id else { return }
+            proxy.scrollTo(lastID, anchor: .bottom)
+        }
+    }
+
     private var activeLanguageBadge: String {
         viewModel.activeSpeechLocale.lowercased().hasPrefix("es") ? "ES" : "EN"
     }
 
     var body: some View {
-        VStack(spacing: 8) {
-            // OSKO's minimalist physical presence — slightly asymmetric organic-tech silhouette
-            ZStack {
-                OSKOBodyShape()
-                    .fill(Color.oskoPetrolBlue)
-                    .overlay(
-                        OSKOBodyShape()
-                            .stroke(Color.oskoTurquoise.opacity(0.45), lineWidth: 0.75)
-                    )
-
-                OSKOEyesView(viewModel: viewModel)
-
-                if !viewModel.isModelLoaded && viewModel.modelError == nil {
-                    Circle()
-                        .fill(Color.oskoSilver.opacity(0.75))
-                        .frame(width: 3.5, height: 3.5)
-                        .offset(x: 20, y: 0)
-                        .accessibilityLabel("Cargando modelo")
-                }
-            }
-            .frame(
-                width: OSKOPanelLayout.collapsedBodySize.width,
-                height: OSKOPanelLayout.collapsedBodySize.height
-            )
-            .clipShape(OSKOBodyShape())
-            .contentShape(OSKOBodyShape())
-            .rotationEffect(.degrees(floatTiltDegrees))
-            .offset(floatOffset)
-            .onTapGesture {
-                withAnimation(.spring(response: 0.30, dampingFraction: 0.85)) {
-                    viewModel.togglePanelExpanded()
-                }
-            }
+        // When expanded, spacing is negative so the card keeps its pre-48pt-body position
+        // (OSKOPanelLayout.expandedCardTopInset); the body is raised above the card via zIndex.
+        VStack(spacing: viewModel.isPanelExpanded ? OSKOPanelLayout.expandedBodyToCardSpacing : 8) {
+            OSKOFloatingBodyView(viewModel: viewModel)
+                .zIndex(1)
 
             if viewModel.isPanelExpanded {
                 VStack(spacing: 0) {
@@ -79,14 +113,10 @@ struct NotchView: View {
                             }
                             .frame(maxHeight: 340)
                             .onChange(of: viewModel.chatHistory.count) { _, _ in
-                                guard let lastID = viewModel.chatHistory.last?.id else { return }
-                                withAnimation(.easeOut(duration: 0.15)) {
-                                    proxy.scrollTo(lastID, anchor: .bottom)
-                                }
+                                scheduleScrollToBottom(proxy)
                             }
                             .onChange(of: viewModel.chatHistory.last?.text) { _, _ in
-                                guard let lastID = viewModel.chatHistory.last?.id else { return }
-                                proxy.scrollTo(lastID, anchor: .bottom)
+                                scheduleScrollToBottom(proxy)
                             }
                         }
                     }
@@ -102,7 +132,7 @@ struct NotchView: View {
                                     Circle()
                                         .fill(viewModel.isListening ? Color.oskoTurquoise : Color.white.opacity(0.08))
                                 )
-                                .foregroundColor(viewModel.isListening ? Color.oskoAmber : Color.oskoSilver)
+                                .foregroundStyle(viewModel.isListening ? Color.oskoAmber : Color.oskoSilver)
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel(viewModel.isListening ? "Detener escucha de voz" : "Activar escucha de voz")
@@ -120,7 +150,7 @@ struct NotchView: View {
                                     RoundedRectangle(cornerRadius: 6)
                                         .stroke(Color.oskoSilver.opacity(0.22), lineWidth: 0.75)
                                 )
-                                .foregroundColor(Color.oskoSilver)
+                                .foregroundStyle(Color.oskoSilver)
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel("Cambiar idioma de reconocimiento de voz (\(activeLanguageBadge))")
@@ -131,10 +161,10 @@ struct NotchView: View {
                             .background(Color.white.opacity(0.08))
                             .overlay(
                                 RoundedRectangle(cornerRadius: 8)
-                                    .stroke(Color.oskoSilver.opacity(0.18), lineWidth: 1)
+                                    .stroke(Color.white.opacity(0.14), lineWidth: 1)
                             )
-                            .cornerRadius(8)
-                            .foregroundColor(.white)
+                            .clipShape(.rect(cornerRadius: 8))
+                            .foregroundStyle(.white)
                             .onSubmit {
                                 submitMessage()
                             }
@@ -145,7 +175,7 @@ struct NotchView: View {
                                 .scaledToFit()
                                 .frame(width: 15, height: 15)
                                 .padding(6)
-                                .foregroundColor(viewModel.isVoiceOutputEnabled ? Color.oskoAmber : Color.oskoSilver.opacity(0.45))
+                                .foregroundStyle(viewModel.isVoiceOutputEnabled ? Color.oskoAmber : Color.oskoSilver.opacity(0.45))
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel(viewModel.isVoiceOutputEnabled ? "Escuchar o silenciar voz de OSKO" : "Activar voz de OSKO")
@@ -154,7 +184,7 @@ struct NotchView: View {
                             Image(systemName: "arrow.up.circle.fill")
                                 .resizable()
                                 .frame(width: 28, height: 28)
-                                .foregroundColor(canSend ? Color.oskoAmber : Color.oskoSilver.opacity(0.35))
+                                .foregroundStyle(canSend ? Color.oskoAmber : Color.oskoSilver.opacity(0.35))
                         }
                         .buttonStyle(.plain)
                         .disabled(!canSend)
@@ -163,12 +193,31 @@ struct NotchView: View {
                     .padding()
                 }
                 .frame(width: OSKOPanelLayout.expandedCardWidth)
-                .background(Color.oskoPetrolBlue.opacity(0.96))
+                .background(
+                    ZStack {
+                        Rectangle().fill(.ultraThinMaterial).opacity(0.55)
+                        Color.oskoPetrolBlue.opacity(0.20)
+                        LinearGradient(
+                            colors: [Color.white.opacity(0.10), Color.oskoTurquoise.opacity(0.06)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    }
+                    .clipShape(.rect(cornerRadius: 20))
+                )
                 .overlay(
                     RoundedRectangle(cornerRadius: 20)
-                        .stroke(Color.oskoTurquoise.opacity(0.35), lineWidth: 1)
+                        .stroke(
+                            LinearGradient(
+                                colors: [Color.white.opacity(0.35), Color.oskoTurquoise.opacity(0.12)],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            ),
+                            lineWidth: 1
+                        )
                 )
-                .cornerRadius(20)
+                .environment(\.colorScheme, .dark)
+                .shadow(color: .black.opacity(0.25), radius: 16, x: 0, y: 6)
                 .transition(.move(edge: .top).combined(with: .opacity))
             }
 
@@ -184,19 +233,6 @@ struct NotchView: View {
                 : OSKOPanelLayout.collapsedPanelSize.height,
             alignment: .top
         )
-        .task {
-            while !Task.isCancelled {
-                let elapsed = Date().timeIntervalSinceReferenceDate - floatStartTime
-                let pose = OSKOGazeMath.floatingPose(
-                    at: elapsed,
-                    emotion: viewModel.currentEmotion,
-                    isThinking: viewModel.isThinking
-                )
-                floatOffset = pose.offset
-                floatTiltDegrees = pose.tiltDegrees
-                try? await Task.sleep(for: .milliseconds(50))
-            }
-        }
     }
 
     @ViewBuilder
@@ -205,14 +241,14 @@ struct NotchView: View {
             HStack(spacing: 8) {
                 Text("Error al cargar: \(error)")
                     .font(.caption2)
-                    .foregroundColor(Color.oskoSilver)
+                    .foregroundStyle(Color.oskoSilver)
                     .lineLimit(2)
                 Spacer()
                 Button("Reintentar") {
                     viewModel.retryModelLoad()
                 }
                 .font(.caption2.weight(.medium))
-                .foregroundColor(Color.oskoAmber)
+                .foregroundStyle(Color.oskoAmber)
                 .buttonStyle(.plain)
             }
             .padding(.horizontal)
@@ -224,7 +260,7 @@ struct NotchView: View {
                     .frame(width: 5, height: 5)
                 Text("Despertando...")
                     .font(.caption2)
-                    .foregroundColor(Color.oskoSilver)
+                    .foregroundStyle(Color.oskoSilver)
                 Spacer()
             }
             .padding(.horizontal)
@@ -236,7 +272,7 @@ struct NotchView: View {
                     .frame(width: 5, height: 5)
                 Text("Pensando...")
                     .font(.caption2)
-                    .foregroundColor(Color.oskoSilver)
+                    .foregroundStyle(Color.oskoSilver)
                 Spacer()
             }
             .padding(.horizontal)
@@ -248,7 +284,7 @@ struct NotchView: View {
                     .frame(width: 5, height: 5)
                 Text("Escuchando (\(viewModel.activeSpeechLocale))...")
                     .font(.caption2)
-                    .foregroundColor(Color.oskoSilver)
+                    .foregroundStyle(Color.oskoSilver)
                 Spacer()
             }
             .padding(.horizontal)
@@ -257,7 +293,7 @@ struct NotchView: View {
             HStack(spacing: 6) {
                 Text(speechMessage)
                     .font(.caption2)
-                    .foregroundColor(Color.oskoSilver)
+                    .foregroundStyle(Color.oskoSilver)
                     .lineLimit(1)
                 Spacer()
             }
@@ -285,9 +321,13 @@ struct ChatBubble: View {
 
             Text(message.text)
                 .padding(10)
-                .background(message.isUser ? Color.oskoTurquoise : Color.white.opacity(0.12))
-                .foregroundColor(message.isUser ? .white : Color.oskoSilver)
-                .cornerRadius(12)
+                .background(message.isUser ? Color.oskoTurquoise.opacity(0.75) : Color.white.opacity(0.10))
+                .foregroundStyle(message.isUser ? .white : Color.oskoSilver)
+                .clipShape(.rect(cornerRadius: 12))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12)
+                        .stroke(Color.white.opacity(message.isUser ? 0.15 : 0.12), lineWidth: 1)
+                )
 
             if let onSpeak {
                 Button(action: onSpeak) {
@@ -297,7 +337,7 @@ struct ChatBubble: View {
                         .frame(width: 11, height: 11)
                         .padding(5)
                         .background(Circle().fill(Color.white.opacity(0.08)))
-                        .foregroundColor(Color.oskoAmber)
+                        .foregroundStyle(Color.oskoAmber)
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Escuchar respuesta de OSKO")
