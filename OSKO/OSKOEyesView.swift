@@ -12,6 +12,14 @@ import SwiftUI
 struct OSKOEyesView: View {
     @ObservedObject var viewModel: OSKOViewModel
     @State private var isBlinking = false
+    @State private var displayGazeOffset: CGSize = .zero
+
+    /// Single multiplier applied to every eye dimension (sizes, spacing, offsets, gaze).
+    private static let eyeScale: CGFloat = 1.7
+    /// Eyes sit slightly below the geometric center to match the blob's dark inner core.
+    private static let verticalBias: CGFloat = 2.0
+
+    private var k: CGFloat { Self.eyeScale }
 
     private struct EyeStyle: Equatable {
         let leftSize: CGSize
@@ -31,28 +39,30 @@ struct OSKOEyesView: View {
         let style = eyeStyle(for: viewModel.currentEmotion)
         let blinkFactor: CGFloat = isBlinking ? 0.15 : 1.0
 
-        HStack(spacing: style.spacing) {
-            RoundedRectangle(cornerRadius: style.leftCornerRadius, style: .continuous)
-                .fill(Color.oskoAmber.opacity(style.opacity))
-                .frame(
-                    width: style.leftSize.width,
-                    height: max(1.0, style.leftSize.height * blinkFactor)
-                )
-                .rotationEffect(style.leftRotation)
-                .offset(y: style.leftOffsetY)
-
-            RoundedRectangle(cornerRadius: style.rightCornerRadius, style: .continuous)
-                .fill(Color.oskoAmber.opacity(style.opacity))
-                .frame(
-                    width: style.rightSize.width,
-                    height: max(1.0, style.rightSize.height * blinkFactor)
-                )
-                .rotationEffect(style.rightRotation)
-                .offset(y: style.rightOffsetY)
+        HStack(spacing: style.spacing * k) {
+            eye(
+                size: style.leftSize,
+                cornerRadius: style.leftCornerRadius,
+                rotation: style.leftRotation,
+                offsetY: style.leftOffsetY,
+                opacity: style.opacity,
+                blinkFactor: blinkFactor
+            )
+            eye(
+                size: style.rightSize,
+                cornerRadius: style.rightCornerRadius,
+                rotation: style.rightRotation,
+                offsetY: style.rightOffsetY,
+                opacity: style.opacity,
+                blinkFactor: blinkFactor
+            )
         }
         .rotationEffect(style.groupRotation)
-        .offset(viewModel.eyeGazeOffset)
-        .frame(width: 26, height: 14)
+        .offset(
+            x: displayGazeOffset.width * k,
+            y: displayGazeOffset.height * k + Self.verticalBias
+        )
+        .frame(width: 26 * k, height: 14 * k)
         .scaleEffect(viewModel.isThinking ? 0.85 : 1.0)
         .animation(.easeInOut(duration: 0.25), value: viewModel.currentEmotion)
         .animation(.easeInOut(duration: 0.22), value: viewModel.isThinking)
@@ -75,10 +85,42 @@ struct OSKOEyesView: View {
         }
         .task {
             while !Task.isCancelled {
-                viewModel.updateGaze(forCursorScreenPoint: NSEvent.mouseLocation)
-                try? await Task.sleep(for: .milliseconds(45))
+                if !viewModel.isThinking {
+                    let next = viewModel.updateGaze(forCursorScreenPoint: NSEvent.mouseLocation)
+                    if abs(next.width - displayGazeOffset.width) > 0.02
+                        || abs(next.height - displayGazeOffset.height) > 0.02 {
+                        displayGazeOffset = next
+                    }
+                }
+                try? await Task.sleep(for: .milliseconds(90))
             }
         }
+    }
+
+    private func eye(
+        size: CGSize,
+        cornerRadius: CGFloat,
+        rotation: Angle,
+        offsetY: CGFloat,
+        opacity: Double,
+        blinkFactor: CGFloat
+    ) -> some View {
+        let height = max(1.0, size.height * k * blinkFactor)
+        let highlight = min(size.width, size.height) * k * 0.32
+        return RoundedRectangle(cornerRadius: cornerRadius * k, style: .continuous)
+            .fill(Color.oskoAmber.opacity(opacity))
+            .frame(width: size.width * k, height: height)
+            .overlay(alignment: .topLeading) {
+                Circle()
+                    .fill(Color.white.opacity(0.85))
+                    .frame(width: highlight, height: highlight)
+                    .padding(.leading, size.width * k * 0.16)
+                    .padding(.top, size.height * k * 0.14)
+                    .scaleEffect(blinkFactor < 1 ? 0.01 : 1)
+                    .opacity(blinkFactor < 1 ? 0 : 1)
+            }
+            .rotationEffect(rotation)
+            .offset(y: offsetY * k)
     }
 
     private func eyeStyle(for emotion: OSKOEmotion) -> EyeStyle {

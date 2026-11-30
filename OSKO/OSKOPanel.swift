@@ -70,10 +70,17 @@ nonisolated struct OSKOScreenGeometry: Sendable, Equatable {
 
 /// Pure geometry and hit-testing rules for OSKO's floating desktop presence.
 nonisolated enum OSKOPanelLayout {
-    static let collapsedPanelSize = NSSize(width: 180, height: 52)
+    static let collapsedPanelSize = NSSize(width: 180, height: 64)
     static let expandedPanelSize = NSSize(width: 380, height: 500)
-    static let collapsedBodySize = NSSize(width: 68, height: 28)
+    static let collapsedBodySize = NSSize(width: 48, height: 48)
     static let topPadding: CGFloat = 8
+    /// Body height before it grew to 48pt. The expanded card position is anchored to this value.
+    static let legacyCollapsedBodyHeight: CGFloat = 28
+    /// Distance from the panel top to the expanded card's top edge (same as before the body grew).
+    static let expandedCardTopInset: CGFloat = topPadding + legacyCollapsedBodyHeight + 8
+    /// VStack spacing between body and card so the card lands at `expandedCardTopInset`.
+    /// Negative because the 48pt body now reaches past the card's top edge; the body is drawn above the card.
+    static let expandedBodyToCardSpacing: CGFloat = expandedCardTopInset - topPadding - collapsedBodySize.height
     static let expandedCardWidth: CGFloat = 350
 
     /// Computes the panel frame in AppKit screen coordinates anchored to the hardware notch or top-center screen edge.
@@ -120,7 +127,7 @@ nonisolated enum OSKOPanelLayout {
     /// Computes the interactive card rect when expanded in local view coordinates (bottom-left AppKit origin).
     static func expandedInteractiveCardRect(in panelBounds: NSRect) -> NSRect {
         let width = min(expandedCardWidth, panelBounds.width - 16)
-        let topY = panelBounds.maxY - topPadding - collapsedBodySize.height - 6
+        let topY = panelBounds.maxY - expandedCardTopInset
         let height = max(120, topY - 8)
         let x = round(panelBounds.midX - (width / 2))
         let y = round(topY - height)
