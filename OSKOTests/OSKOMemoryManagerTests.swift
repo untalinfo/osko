@@ -315,4 +315,80 @@ struct OSKOMemoryManagerTests {
         #expect(aboutMe.contains("User's name is Oscar"))
         #expect(aboutMe.contains("arquitectura limpia"))
     }
+
+    @Test("Name questions in ES and EN retrieve the name fact even when newer generic and negative facts exist")
+    func nameQuestionsSurfaceNameFact() async throws {
+        let (dir, fileURL) = makeIsolatedStorageURL()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let manager = OSKOMemoryManager(storageURL: fileURL)
+        await manager.saveObservation(content: "El usuario se llama Oscar.")
+        // Newer, generic identity-ish facts used to win the recency tie-break and evict the name fact.
+        let fillers = [
+            "A Oscar le gusta el diseño minimalista.",
+            "Al usuario le gusta explorar ideas.",
+            "Oscar prefiere la playa.",
+            "Al usuario le gusta la colaboración.",
+            "El usuario prefiere despertar y tomar un café.",
+            "Al usuario le gusta la exploración de ideas.",
+        ]
+        for filler in fillers {
+            try await Task.sleep(for: .milliseconds(5))
+            await manager.saveObservation(content: filler)
+        }
+        // Absence facts are artifacts of "I don't know" answers and must never be stored.
+        await manager.saveObservation(content: "El usuario no ha compartido su nombre.")
+        await manager.saveObservation(content: "The user has not shared their name.")
+
+        let queries = [
+            "como me llamo", "¿Cómo me llamo?", "cual es mi nombre", "cuál es mi nombre?",
+            "what's my name", "What is my name?", "who am I",
+        ]
+        for query in queries {
+            let result = await manager.retrieveRelevantMemories(for: query)
+            #expect(result.contains("El usuario se llama Oscar."), "query: \(query)")
+            #expect(!result.contains("no ha compartido"), "query: \(query)")
+            #expect(!result.contains("has not shared"), "query: \(query)")
+        }
+    }
+
+    @Test("Name facts rank first for name queries")
+    func nameFactRanksFirst() async throws {
+        let (dir, fileURL) = makeIsolatedStorageURL()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let manager = OSKOMemoryManager(storageURL: fileURL)
+        await manager.saveObservation(content: "El usuario se llama Oscar.")
+        try await Task.sleep(for: .milliseconds(5))
+        await manager.saveObservation(content: "Al usuario le gusta el café.")
+
+        let result = await manager.retrieveRelevantMemories(for: "como me llamo")
+        let lines = result.components(separatedBy: "\n")
+        #expect(lines.dropFirst().first == "- El usuario se llama Oscar.")
+    }
+
+    @Test("Absence facts are rejected on save and purged from existing stores on warmUp")
+    func absenceFactsAreRejected() async throws {
+        let (dir, fileURL) = makeIsolatedStorageURL()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let manager = OSKOMemoryManager(storageURL: fileURL)
+        await manager.saveObservation(content: "El usuario no ha compartido su nombre.")
+        #expect(!FileManager.default.fileExists(atPath: fileURL.path))
+
+        try FileManager.default.createDirectory(
+            at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true
+        )
+        let legacy = [
+            OSKOMemoryManager.Observation(content: "El usuario se llama Oscar."),
+            OSKOMemoryManager.Observation(content: "El usuario no ha compartido su nombre."),
+        ]
+        try JSONEncoder().encode(legacy).write(to: fileURL)
+
+        let reader = OSKOMemoryManager(storageURL: fileURL)
+        await reader.warmUp()
+        let result = await reader.retrieveRelevantMemories(for: "cual es mi nombre")
+        #expect(result.contains("se llama Oscar"))
+        #expect(!result.contains("no ha compartido"))
+    }
 }
