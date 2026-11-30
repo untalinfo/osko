@@ -123,8 +123,6 @@
 				2032B302309EE00000A2CAFC /* OSKOTests */,
 			);
 			name = OSKOTests;
-			packageProductDependencies = (
-			);
 			productName = OSKOTests;
 			productReference = 2032B301309EE00000A2CAFC /* OSKOTests.xctest */;
 			productType = "com.apple.product-type.bundle.unit-test";
@@ -335,6 +333,7 @@
 				ENABLE_APP_SANDBOX = NO;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_KEY_LSUIElement = YES;
 				INFOPLIST_KEY_NSHumanReadableCopyright = "";
 				INFOPLIST_KEY_NSMicrophoneUsageDescription = "OSKO uses the microphone to listen to your voice input.";
 				INFOPLIST_KEY_NSSpeechRecognitionUsageDescription = "OSKO uses speech recognition to transcribe your voice input in English and Spanish.";
@@ -366,6 +365,7 @@
 				ENABLE_APP_SANDBOX = NO;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_KEY_LSUIElement = YES;
 				INFOPLIST_KEY_NSHumanReadableCopyright = "";
 				INFOPLIST_KEY_NSMicrophoneUsageDescription = "OSKO uses the microphone to listen to your voice input.";
 				INFOPLIST_KEY_NSSpeechRecognitionUsageDescription = "OSKO uses speech recognition to transcribe your voice input in English and Spanish.";

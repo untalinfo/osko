@@ -8,7 +8,7 @@
 import Foundation
 
 /// Emotional states expressed visually by OSKO in accordance with the OSKO Character Bible.
-enum OSKOEmotion: String, CaseIterable, Sendable {
+nonisolated enum OSKOEmotion: String, CaseIterable, Sendable {
     case idle
     case concentration
     case enthusiasm
@@ -34,7 +34,7 @@ enum OSKOEmotion: String, CaseIterable, Sendable {
 }
 
 /// Conceptual vocal states defined by the OSKO Character Bible (§6).
-enum OSKOVocalState: String, CaseIterable, Sendable {
+nonisolated enum OSKOVocalState: String, CaseIterable, Sendable {
     case organic
     case spark
     case deep
@@ -42,7 +42,7 @@ enum OSKOVocalState: String, CaseIterable, Sendable {
 }
 
 /// Parses model output to extract OSKO's emotional state and clean display text.
-enum CharacterEngine {
+nonisolated enum CharacterEngine {
     struct ParsedResponse: Equatable, Sendable {
         let cleanText: String
         let emotion: OSKOEmotion
