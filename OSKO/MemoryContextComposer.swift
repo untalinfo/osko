@@ -216,6 +216,75 @@ nonisolated enum MemoryContextComposer {
         return terms.contains { text.contains(String($0.prefix(max(5, $0.count - 2)))) }
     }
 
+    // MARK: Unsupported elaboration guard
+
+    /// Causal / elaboration markers (ES + EN) a 3B model uses to invent reasons the stored facts never state.
+    static let causalMarkers: [String] = [
+        "porque", "ya que", "debido a", "puesto que", "dado que", "gracias a", "asi que", "por lo que",
+        "lo cual", "para que", "lo que te", ", lo que",
+        "because", "since", "so that", "which is why", "due to", "which means", "as it ",
+    ]
+
+    /// Range of `marker` in `text` (case/diacritic-insensitive, whole-word at letter edges), starting at `from`.
+    private static func markerRange(_ marker: String, in text: String, from: String.Index) -> Range<String.Index>? {
+        var cursor = from
+        while cursor < text.endIndex,
+              let found = text.range(of: marker, options: [.caseInsensitive, .diacriticInsensitive], range: cursor..<text.endIndex) {
+            let before = found.lowerBound > text.startIndex ? text[text.index(before: found.lowerBound)] : nil
+            let after = found.upperBound < text.endIndex ? text[found.upperBound] : nil
+            let startsWithLetter = marker.first?.isLetter ?? false
+            let endsWithLetter = marker.last?.isLetter ?? false
+            let startOK = !startsWithLetter || before == nil || !before!.isLetter
+            let endOK = !endsWithLetter || after == nil || !after!.isLetter
+            if startOK && endOK { return found }
+            cursor = found.upperBound
+        }
+        return nil
+    }
+
+    /// Earliest causal marker in `reply` that the stored `facts` do not themselves contain.
+    private static func firstUnsupportedMarker(in reply: String, facts: [String]) -> Range<String.Index>? {
+        let factsText = facts.joined(separator: " ")
+        var best: Range<String.Index>?
+        for marker in causalMarkers {
+            if markerRange(marker, in: factsText, from: factsText.startIndex) != nil { continue }
+            guard let found = markerRange(marker, in: reply, from: reply.startIndex) else { continue }
+            if best == nil || found.lowerBound < best!.lowerBound { best = found }
+        }
+        return best
+    }
+
+    /// True when the reply gives a reason / elaboration marker that is not in the stored facts.
+    static func containsUnsupportedCausal(_ reply: String, facts: [String]) -> Bool {
+        firstUnsupportedMarker(in: CharacterEngine.parseResponse(reply).cleanText, facts: facts) != nil
+    }
+
+    /// Deterministically removes every unsupported causal clause: cut from the marker to the end of its sentence.
+    /// An `[EMOTION:x]` tag is preserved. If nothing is left, falls back to the first stored fact in second person.
+    static func strippingUnsupportedCausal(_ reply: String, facts: [String]) -> String {
+        var text = reply
+        var guardCount = 0
+        while guardCount < 8, let found = firstUnsupportedMarker(in: text, facts: facts) {
+            guardCount += 1
+            let stops: Set<Character> = [".", "!", "?", "\n", "["]
+            let end = text[found.upperBound...].firstIndex(where: { stops.contains($0) }) ?? text.endIndex
+            var prefix = String(text[..<found.lowerBound])
+            while let last = prefix.last, last == " " || last == "," || last == ";" { prefix.removeLast() }
+            var rest = String(text[end...])
+            if !prefix.isEmpty, let last = prefix.last, !".!?".contains(last) {
+                if let first = rest.first, ".!?".contains(first) { /* keep the sentence's own punctuation */ } else { prefix += "." }
+            }
+            if prefix.isEmpty, let first = rest.first, ".!?".contains(first) { rest.removeFirst() }
+            text = prefix + (rest.first == "[" && !prefix.isEmpty ? " " : "") + rest
+        }
+        let cleaned = CharacterEngine.parseResponse(text).cleanText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleaned.isEmpty, let first = facts.first {
+            let tag = text.range(of: "[EMOTION:").map { " " + String(text[$0.lowerBound...]) } ?? ""
+            return secondPerson(first) + (secondPerson(first).hasSuffix(".") ? "" : ".") + tag
+        }
+        return text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     /// "para su backend" / "para mi hermano" inside a rewritten fact now addresses the user: "tu".
     private static func secondPersonPossessives(_ text: String) -> String {
         var out = " " + text + " "
