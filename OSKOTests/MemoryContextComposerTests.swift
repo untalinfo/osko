@@ -151,4 +151,36 @@ struct MemoryContextComposerTests {
         #expect(MemoryContextComposer.reply("Sí, te gusta la remolacha.", agreesWithPolarityOf: like))
         #expect(!MemoryContextComposer.reply("No, no te gusta.", agreesWithPolarityOf: like))
     }
+
+    @Test("Project and decision questions retrieve stored projects/decisions first")
+    func projectDecisionRetrieval() async {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("MCC-pd-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = SQLiteMemoryStore(directory: dir)
+        for text in ["Al usuario le gusta la colaboración.", "Al usuario le gusta el diseño minimalista."] { await store.saveObservation(content: text) }
+        await store.saveFact(MemoryFact(type: .profile, topicKey: "user/name", content: "El usuario se llama Oscar"))
+        await store.saveFact(MemoryFact(type: .project, topicKey: "project/app-de-recetas", content: "El usuario está construyendo una app de recetas con SwiftUI"))
+        await store.saveFact(MemoryFact(type: .decision, topicKey: "decision/backend", content: "El usuario decidió usar Postgres para su backend"))
+        await store.saveFact(MemoryFact(type: .decision, topicKey: "decision/cli", content: "El usuario decidió usar Rust para el CLI"))
+
+        for q in ["¿en qué proyecto estoy trabajando?", "¿qué estoy construyendo?", "what am I building?"] {
+            let r = await store.retrieveRelevantMemories(for: q)
+            #expect(r == "MEMORIAS RECUPERADAS:\n- El usuario está construyendo una app de recetas con SwiftUI", "\(q) -> \(r)")
+        }
+        let backend = await store.retrieveRelevantMemories(for: "¿qué decidí sobre el backend?")
+        #expect(backend.hasPrefix("MEMORIAS RECUPERADAS:\n- El usuario decidió usar Postgres para su backend"), "\(backend)")
+        let english = await store.retrieveRelevantMemories(for: "what did I decide about the backend?")
+        #expect(english.contains("Postgres"), "\(english)")
+        #expect(!(await store.retrieveRelevantMemories(for: "cuéntame un chiste")).contains("recetas"))
+        #expect(MemoryContextComposer.isDirectFactQuestion("¿en qué proyecto estoy trabajando?"))
+        #expect(MemoryContextComposer.isDirectFactQuestion("¿qué decidí sobre el backend?"))
+    }
+
+    @Test("Second-person rewrite for projects and decisions")
+    func projectSecondPerson() {
+        #expect(MemoryContextComposer.secondPerson("El usuario está construyendo una app de recetas con SwiftUI") == "Estás construyendo una app de recetas con SwiftUI")
+        #expect(MemoryContextComposer.secondPerson("El usuario decidió usar Postgres para su backend") == "Decidiste usar Postgres para tu backend")
+        #expect(MemoryContextComposer.secondPerson("El proyecto del usuario se llama Atlas") == "Tu proyecto se llama Atlas")
+        #expect(MemoryContextComposer.secondPerson("The user is building a recipe app") == "You are building a recipe app")
+    }
 }

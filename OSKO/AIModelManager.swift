@@ -278,15 +278,26 @@ class AIModelManager: ObservableObject, OSKOAIManaging {
             repetitionPenalty: isGrounded ? nil : 1.1
         )
 
-        let firstAttempt = try await backend.generateStream(request: request, onToken: onToken)
+        // Fact-grounded questions are validated BEFORE anything is shown: the first reply may contradict the stored
+        // fact and be retried, and the user must never see the wrong text flash by. The UI keeps its thinking
+        // indicator meanwhile; the validated reply is delivered as one chunk. Other turns stream incrementally.
         let facts = Self.memoryFacts(from: context)
+        let isDirectFact = isGrounded && MemoryContextComposer.isDirectFactQuestion(prompt)
+        let sink: @MainActor (String) -> Void = { token in
+            if !isDirectFact { onToken(token) }
+        }
+        func deliver(_ reply: String) -> String {
+            if isDirectFact, !Self.isBlankAfterCleaning(reply) { onToken(reply) }
+            return reply
+        }
+
+        let firstAttempt = try await backend.generateStream(request: request, onToken: sink)
         let isYesNo = MemoryContextComposer.isYesNoPreferenceQuestion(prompt)
-        let ignoresFacts = isGrounded
-            && MemoryContextComposer.isDirectFactQuestion(prompt)
+        let ignoresFacts = isDirectFact
             && (isYesNo
                 ? !MemoryContextComposer.reply(firstAttempt, agreesWithPolarityOf: facts[0])
                 : !MemoryContextComposer.reply(firstAttempt, echoesAnyOf: facts))
-        guard Self.isBlankAfterCleaning(firstAttempt) || ignoresFacts else { return firstAttempt }
+        guard Self.isBlankAfterCleaning(firstAttempt) || ignoresFacts else { return deliver(firstAttempt) }
 
         try Task.checkCancellation()
         if ignoresFacts {
@@ -297,19 +308,19 @@ class AIModelManager: ObservableObject, OSKOAIManaging {
             let isolatedRequest = LLMGenerationRequest(
                 messages: isolated, maxTokens: 512, temperature: 0.1, topP: 0.9, repetitionPenalty: nil
             )
-            let retry = try await backend.generateStream(request: isolatedRequest, onToken: onToken)
-            if !Self.isBlankAfterCleaning(retry) { return retry }
+            let retry = try await backend.generateStream(request: isolatedRequest, onToken: sink)
+            if !Self.isBlankAfterCleaning(retry) { return deliver(retry) }
             // Still blank: fall through to the blank-specific retry below.
         }
 
         // A 3B model sometimes emits only `[EMOTION:x]` (or nothing). Retry once with a stronger instruction
         // appended to the final user turn and a lower temperature, memory included.
         logger.warning("Model returned a blank response (tag-only or empty); retrying once with a stronger instruction")
-        let retry = try await backend.generateStream(request: Self.strengthenedRetry(of: request), onToken: onToken)
+        let retry = try await backend.generateStream(request: Self.strengthenedRetry(of: request), onToken: sink)
         if Self.isBlankAfterCleaning(retry) {
             logger.error("Model returned a blank response twice; caller must show a fallback")
         }
-        return retry
+        return deliver(retry)
     }
 
     nonisolated static let groundedTemperature: Float = 0.3

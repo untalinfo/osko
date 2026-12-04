@@ -69,8 +69,8 @@ struct MemoryExtractionPipelineTests {
         let directory: URL
     }
 
-    private func makeEnvironment(preFilter: Bool = true) async -> Environment {
-        let directory = FileManager.default.temporaryDirectory
+    private func makeEnvironment(preFilter: Bool = true, directory: URL? = nil) async -> Environment {
+        let directory = directory ?? FileManager.default.temporaryDirectory
             .appendingPathComponent("MemoryExtractionPipelineTests-\(UUID().uuidString)", isDirectory: true)
         let backend = ScriptedBackend()
         let manager = AIModelManager(backend: backend)
@@ -92,6 +92,27 @@ struct MemoryExtractionPipelineTests {
         viewModel.sendMessage()
         await viewModel.lastResponseTask?.value
         if waitForMemory { await viewModel.lastMemoryExtractionTask?.value }
+    }
+
+    @Test("A soft-deleted dislike is revived when the user states it again, across a restart")
+    func tombstonedDislikeIsRestated() async {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("MemoryExtractionPipelineTests-tomb-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        do {
+            let seed = SQLiteMemoryStore(directory: directory)
+            await seed.saveFact(MemoryFact(type: .preference, topicKey: "user/preference/remolacha", content: "Al usuario no le gusta la remolacha"))
+            await seed.softDelete(id: await seed.records()[0].id)
+            #expect(await seed.records().isEmpty)
+        }
+        let env = await makeEnvironment(directory: directory)
+        await send("no me gusta la remolacha", on: env.viewModel)
+
+        let records = await env.store.records()
+        #expect(records.count == 1)
+        #expect(records.first?.content == "Al usuario no le gusta la remolacha")
+        let reopened = SQLiteMemoryStore(directory: directory)
+        #expect(await reopened.retrieveRelevantMemories(for: "¿me gusta la remolacha?").contains("no le gusta la remolacha"))
     }
 
     // MARK: The reported bug
@@ -157,7 +178,10 @@ struct MemoryExtractionPipelineTests {
         await send("no me gusta la remolacha, y estoy armando una app de notas", on: env.viewModel)
         let byKey = Dictionary(uniqueKeysWithValues: await env.store.records().map { ($0.topicKey ?? "", $0.content) })
         #expect(byKey["user/preference/remolacha"] == "Al usuario no le gusta la remolacha")
-        #expect(byKey["project/app-notas"] == "El usuario está armando una app de notas")
+        // The project statement is now captured by the rules (key from the user's own words); the LLM's duplicate
+        // of the same project is dropped by the anchor merge, so exactly one project row remains.
+        #expect(byKey["project/app-de-notas"] == "El usuario está armando una app de notas")
+        #expect(byKey["project/app-notas"] == nil)
         #expect(byKey.count == 2)
     }
 
@@ -243,6 +267,35 @@ struct MemoryExtractionPipelineTests {
         #expect(MemoryFactParser.validateDetailed(raw, userText: "¿me gusta la remolacha?").accepted.isEmpty)
         #expect(MemoryFactParser.validateDetailed(raw, userText: "¿me gusta la remolacha?").dropped.first?.reason == .questionMessage)
         #expect(MemoryFactParser.validateDetailed(raw, userText: "me gusta la remolacha").accepted.count == 1)
+    }
+
+    @Test("Projects and decisions are stored by rules even when the LLM returns nothing; questions store nothing")
+    func projectsAndDecisionsByRules() async {
+        let env = await makeEnvironment()
+        defer { try? FileManager.default.removeItem(at: env.directory) }
+        await env.backend.setExtractionResponses([], fallback: #"{"facts":[]}"#)
+        await send("estoy construyendo una app de recetas con SwiftUI", on: env.viewModel)
+        await send("decidí que voy a usar Postgres para mi backend", on: env.viewModel)
+        var byKey = Dictionary(uniqueKeysWithValues: await env.store.records().map { ($0.topicKey ?? "", $0) })
+        #expect(byKey["project/app-de-recetas"]?.content == "El usuario está construyendo una app de recetas con SwiftUI")
+        #expect(byKey["project/app-de-recetas"]?.type == "project")
+        #expect(byKey["decision/backend"]?.content == "El usuario decidió usar Postgres para su backend")
+        #expect(byKey["decision/backend"]?.type == "decision")
+
+        // Questions never store or change anything, even if the LLM invents a fact.
+        let invented = factJSON([("project", "project/otra-app", "El usuario está construyendo otra app")])
+        await env.backend.setExtractionResponses([invented], fallback: invented)
+        let before = await env.store.records().count
+        await send("¿en qué proyecto estoy trabajando?", on: env.viewModel)
+        await send("what am I building?", on: env.viewModel)
+        await send("¿qué decidí sobre el backend?", on: env.viewModel)
+        #expect(await env.store.records().count == before)
+
+        // The same project mentioned again updates the same row.
+        await send("estoy desarrollando una app de recetas para iOS", on: env.viewModel)
+        byKey = Dictionary(uniqueKeysWithValues: await env.store.records().map { ($0.topicKey ?? "", $0) })
+        #expect(byKey["project/app-de-recetas"]?.content == "El usuario está desarrollando una app de recetas para iOS")
+        #expect(byKey.keys.filter { $0.hasPrefix("project/") }.count == 1)
     }
 
     @Test("Multi-fact reply: every valid fact is stored with its type and key; junk facts are dropped")

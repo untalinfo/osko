@@ -598,9 +598,26 @@ nonisolated enum RuleBasedFactExtractor {
                     out.append(profileFact("user/studies", "El usuario estudia \(study.text)", anchors: [study.folded]))
                 }
 
+            // ---- Projects and decisions
+            case "estoy":
+                guard !neg, !pastSentence, !hasRelationBefore(t, i) else { continue }
+                out += projectFacts(t, at: i, english: false)
+            case "decidi", "decidimos":
+                guard !neg, !hasRelationBefore(t, i) else { continue }
+                out += decisionFacts(t, at: i, english: false)
+            case "voy", "vamos":
+                guard !neg, !hasRelationBefore(t, i), f(t, i + 1) == "a" else { continue }
+                // "decidí que voy a usar ..." is already handled from "decidí".
+                if f(t, i - 1) == "que", f(t, i - 2).hasPrefix("decid") { continue }
+                out += decisionFacts(t, at: i, english: false)
+            case "we":
+                guard !neg, f(t, i + 1) == "decided", !hasRelationBefore(t, i) else { continue }
+                out += decisionFacts(t, at: i, english: true)
+
             // ---- Favorites
             case "mi", "mis", "my":
                 if let fact = favoriteFact(t, at: i) { out.append(fact) }
+                out += projectNameFacts(t, at: i)
                 out += relationFacts(t, at: i)
             case "tengo", "have":
                 out += relationFacts(t, at: i)
@@ -628,6 +645,182 @@ nonisolated enum RuleBasedFactExtractor {
             }
         }
         return out
+    }
+
+
+    // MARK: Projects and decisions
+
+    private static let projectNouns: Set<String> = [
+        "app", "apps", "aplicacion", "aplicaciones", "proyecto", "proyectos", "sitio", "sitios", "web", "pagina", "juego",
+        "videojuego", "sistema", "bot", "libreria", "herramienta", "plataforma", "api", "backend", "frontend", "tienda",
+        "startup", "negocio", "programa", "script", "extension", "plugin", "tesis", "website", "site", "game", "tool",
+        "library", "platform", "store", "shop", "business", "program", "framework", "cli", "servicio", "microservicio",
+        "dashboard", "blog", "portafolio", "portfolio", "empresa", "producto", "product", "engine", "motor", "compilador",
+        "compiler", "clone", "clon", "modelo", "model", "pipeline", "sdk", "app's", "newsletter", "podcast", "canal",
+    ]
+    private static let projectAdverbs: Set<String> = [
+        "ahora", "actualmente", "ya", "justo", "aun", "todavia", "tambien", "currently", "now", "still", "just", "also", "really",
+    ]
+    private static let projectObjectStops: Set<String> = [
+        "pero", "porque", "aunque", "mientras", "pues", "cuando", "donde", "y", "e", "o", "hoy", "ahora", "ayer", "actualmente",
+        "desde", "hasta", "durante", "but", "because", "although", "while", "and", "or", "so", "since", "when", "where",
+        "today", "now", "currently", "until",
+    ]
+    private static let projectRejectStart: Set<String> = [
+        "esto", "eso", "ello", "nada", "algo", "todo", "mucho", "poco", "ti", "contigo", "osko", "this", "that", "it", "nothing",
+        "something", "anything", "everything", "much", "equipo", "team", "casa", "home", "oficina", "office", "tarea", "tareas",
+    ]
+
+    private static func hasRelationBefore(_ t: [Tok], _ i: Int) -> Bool {
+        t[..<i].contains { relationsES[$0.folded] != nil || relationsEN[$0.folded] != nil }
+    }
+
+    /// Free-text object of a project/decision phrase: up to `maxTokens`, ends at a comma, a conjunction or a time word.
+    private static func captureObject(
+        _ t: [Tok], from start: Int, maxTokens: Int, extraStops: Set<String> = []
+    ) -> (tokens: [Tok], end: Int)? {
+        guard start < t.count, !projectRejectStart.contains(t[start].folded) else { return nil }
+        var parts: [Tok] = []
+        var k = start
+        let stops = projectObjectStops.union(extraStops)
+        while k < t.count, parts.count < maxTokens {
+            let token = t[k]
+            if stops.contains(token.folded), !token.isCapitalized || !parts.isEmpty { break }
+            if rejectAny.contains(token.folded) || negations.contains(token.folded) { return nil }
+            guard token.text.range(of: #"^[\p{L}\p{N}][\p{L}\p{N}'.&+#-]*$"#, options: .regularExpression) != nil else { break }
+            parts.append(token)
+            k += 1
+            if token.breakAfter { break }
+        }
+        while let last = parts.last, danglingTail.contains(last.folded) { parts.removeLast() }
+        guard !parts.isEmpty else { return nil }
+        return (parts, start + parts.count)
+    }
+
+    private static func isProjectLike(_ tokens: [Tok]) -> Bool {
+        tokens.contains { projectNouns.contains($0.folded) } || tokens.dropFirst().contains { $0.isCapitalized }
+            || (tokens.first?.isCapitalized == true && tokens.count >= 1 && tokens.first.map { !articles.contains($0.folded) } == true)
+    }
+
+    private static func projectFacts(_ t: [Tok], at i: Int, english: Bool) -> [RuleFact] {
+        var j = i + 1
+        if english, f(t, i) == "i", f(t, j) == "am" { j += 1 }
+        var skipped = 0
+        while projectAdverbs.contains(f(t, j)), skipped < 2 { j += 1; skipped += 1 }
+        let verbToken = f(t, j)
+        let gerunds: Set<String> = english
+            ? ["building", "developing", "creating", "making", "designing", "programming", "working"]
+            : ["construyendo", "desarrollando", "armando", "creando", "haciendo", "disenando", "programando", "montando", "lanzando", "trabajando"]
+        guard gerunds.contains(verbToken) else { return [] }
+        var objectStart = j + 1
+        let isWorking = verbToken == "trabajando" || verbToken == "working"
+        if isWorking {
+            guard f(t, objectStart) == (english ? "on" : "en") else { return [] }
+            objectStart += 1
+        }
+        guard let (object, _) = captureObject(t, from: objectStart, maxTokens: 8) else { return [] }
+        // Precision: "estoy haciendo la cena" / "I'm working on it" are not projects.
+        guard isProjectLike(object) else { return [] }
+        let objectText = object.map(\.text).joined(separator: " ")
+        let key = slug(objectText, maxTokens: 3)
+        guard !key.isEmpty else { return [] }
+        let verb = t[j].text.lowercased()
+        let prefix = english ? "The user is" : "El usuario está"
+        let content = isWorking
+            ? "\(prefix) \(verb) \(english ? "on" : "en") \(objectText)"
+            : "\(prefix) \(verb) \(objectText)"
+        let folded = MemoryTextRules.collapseWords(object.map(\.folded).filter { !articles.contains($0) }.joined(separator: " "))
+        return [RuleFact(
+            fact: MemoryFact(type: .project, topicKey: "project/\(key)", content: content),
+            anchors: folded.count >= 4 ? [folded] : []
+        )]
+    }
+
+    private static func possessiveToThird(_ text: String, english: Bool) -> String {
+        text.split(separator: " ").map { word -> String in
+            switch word.lowercased() {
+            case "mi": return "su"
+            case "mis": return "sus"
+            case "my": return "their"
+            default: return String(word)
+            }
+        }.joined(separator: " ")
+    }
+
+    /// "decidí (que) voy a usar X para Y", "voy a usar X para Y", "I decided to use X for Y".
+    private static func decisionFacts(_ t: [Tok], at i: Int, english: Bool) -> [RuleFact] {
+        var j = i + 1
+        let trigger = f(t, i)
+        let explicitDecision = trigger.hasPrefix("decid") || trigger == "we" || trigger == "decided"
+        if trigger == "we" { j += 1 } // we decided
+        if english {
+            guard f(t, j) == "to" else { return [] }
+            j += 1
+        } else {
+            if f(t, j) == "que" { j += 1 }
+            if ["voy", "vamos"].contains(f(t, j)), f(t, j + 1) == "a" { j += 2 }
+            else if trigger == "voy" || trigger == "vamos" { j = i + 2 }
+            else if f(t, j) == "a" { return [] }
+        }
+        let usage: Set<String> = english ? ["use", "go", "adopt", "switch", "pick", "choose"] : ["usar", "utilizar", "emplear"]
+        guard usage.contains(f(t, j)) else { return [] }
+        var k = j + 1
+        if english, f(t, j) == "go" || f(t, j) == "switch" {
+            guard ["with", "to"].contains(f(t, k)) else { return [] }
+            k += 1
+        }
+        let purposeWords: Set<String> = english ? ["for"] : ["para"]
+        guard let (what, end) = captureObject(t, from: k, maxTokens: 4, extraStops: purposeWords) else { return [] }
+        var purpose: [Tok] = []
+        if purposeWords.contains(f(t, end)), let (p, _) = captureObject(t, from: end + 1, maxTokens: 6) {
+            purpose = p
+        }
+        if !explicitDecision {
+            // A bare "voy a usar X para Y" is only a decision when X is a named tool and the purpose is stated.
+            guard !purpose.isEmpty, what.contains(where: { $0.isCapitalized }) else { return [] }
+        } else {
+            guard what.contains(where: { $0.isCapitalized }) || !purpose.isEmpty else { return [] }
+        }
+        let whatText = what.map(\.text).joined(separator: " ")
+        let purposeText = possessiveToThird(purpose.map(\.text).joined(separator: " "), english: english)
+        let keySource = purpose.isEmpty ? whatText : purpose.filter { !["mi", "mis", "su", "sus", "my", "the", "el", "la", "los", "las"].contains($0.folded) }.map(\.text).joined(separator: " ")
+        let key = slug(keySource, maxTokens: 2)
+        guard !key.isEmpty else { return [] }
+        let content: String
+        if english {
+            content = "The user decided to use \(whatText)" + (purpose.isEmpty ? "" : " for \(purposeText)")
+        } else {
+            content = "El usuario decidió usar \(whatText)" + (purpose.isEmpty ? "" : " para \(purposeText)")
+        }
+        let folded = MemoryTextRules.collapseWords(what.map(\.folded).joined(separator: " "))
+        return [RuleFact(
+            fact: MemoryFact(type: .decision, topicKey: "decision/\(key)", content: content),
+            anchors: folded.count >= 3 ? [folded] : []
+        )]
+    }
+
+    /// "mi proyecto se llama X" / "my project is called X".
+    private static func projectNameFacts(_ t: [Tok], at i: Int) -> [RuleFact] {
+        let english = f(t, i) == "my"
+        let noun = f(t, i + 1)
+        if english {
+            guard ["project", "app", "startup", "game", "bot"].contains(noun), f(t, i + 2) == "is",
+                  ["called", "named"].contains(f(t, i + 3)), let name = captureName(t, from: i + 4) else { return [] }
+            return [projectNameFact(name: name, content: "The user's \(noun) is called \(name)")]
+        }
+        guard ["proyecto", "app", "aplicacion", "startup", "juego", "bot"].contains(noun), f(t, i + 2) == "se", f(t, i + 3) == "llama",
+              let name = captureName(t, from: i + 4) else { return [] }
+        let display = t[i + 1].text.lowercased()
+        let article = ["proyecto", "juego", "bot"].contains(noun) ? "El" : "La"
+        return [projectNameFact(name: name, content: "\(article) \(display) del usuario se llama \(name)")]
+    }
+
+    private static func projectNameFact(name: String, content: String) -> RuleFact {
+        let key = slug(name, maxTokens: 3)
+        return RuleFact(
+            fact: MemoryFact(type: .project, topicKey: "project/\(key)", content: content),
+            anchors: MemoryTextRules.normalizeFolded(name).count >= 3 ? [MemoryTextRules.collapseWords(MemoryTextRules.normalizeFolded(name))] : []
+        )
     }
 
     private static func jobPhrase(_ t: [Tok], from i: Int, connector: String) -> (text: String, folded: String)? {
@@ -846,6 +1039,10 @@ nonisolated enum RuleBasedFactExtractor {
                 if f(t, j + 1) == "in", let place = capturePlace(t, from: j + 2) {
                     out.append(profileFact("user/location", "The user lives in \(place.text)", anchors: [place.folded]))
                 }
+            case "building", "developing", "creating", "making", "designing", "programming", "working":
+                if !hasRelationBefore(t, i), !hasPastMarker(t), !isNegated(t, i) {
+                    out += projectFacts(t, at: i, english: true)
+                }
             case "studying":
                 if let study = capturePhrase(t, from: j + 1, maxTokens: 4, rejectStart: studyReject) {
                     out.append(profileFact("user/studies", "The user studies \(study.text)", anchors: [study.folded]))
@@ -902,6 +1099,9 @@ nonisolated enum RuleBasedFactExtractor {
             let connector = f(t, j + 1)
             guard ["at", "for", "as", "in"].contains(connector), let job = jobPhrase(t, from: j + 2, connector: connector) else { return [] }
             return [profileFact("user/job", "The user works \(connector) \(job.text)", anchors: [job.folded])]
+        case "decided":
+            guard !hasRelationBefore(t, j) else { return [] }
+            return decisionFacts(t, at: j, english: true)
         case "study":
             guard let study = capturePhrase(t, from: j + 1, maxTokens: 4, rejectStart: studyReject) else { return [] }
             return [profileFact("user/studies", "The user studies \(study.text)", anchors: [study.folded])]

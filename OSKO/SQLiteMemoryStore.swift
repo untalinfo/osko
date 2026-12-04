@@ -59,6 +59,10 @@ nonisolated enum MemoryQueryBuilder {
 
         // Concept bridges: "como me llamo" must reach "se llama Oscar"; "who am I" has no content words at all.
         var bridge: [String] = []
+        // "¿en qué proyecto estoy trabajando?" must reach "está construyendo una app...": add the verb stems.
+        let pd = MemoryContextComposer.projectDecisionIntent(collapsed: collapsed)
+        if pd.project { bridge += ["construyendo", "desarrollando", "armando", "creando", "haciendo", "trabajando", "programando", "disenando", "building", "developing", "working", "creating", "making", "proyecto", "project"] }
+        if pd.decision { bridge += ["decidio", "decided"] }
         if isName || isIdentity { bridge += MemoryTextRules.nameContentTerms.sorted() }
         if isIdentity { bridge += MemoryTextRules.identityContentTerms.sorted() }
         for term in bridge {
