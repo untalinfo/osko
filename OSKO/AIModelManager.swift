@@ -297,7 +297,27 @@ class AIModelManager: ObservableObject, OSKOAIManaging {
             && (isYesNo
                 ? !MemoryContextComposer.reply(firstAttempt, agreesWithPolarityOf: facts[0])
                 : !MemoryContextComposer.reply(firstAttempt, echoesAnyOf: facts))
-        guard Self.isBlankAfterCleaning(firstAttempt) || ignoresFacts else { return deliver(firstAttempt) }
+        // Grounded replies must not invent reasons ("...porque te atrae su facilidad"): an unsupported causal
+        // clause triggers one isolated retry with an extra instruction; if it persists, the clause is cut.
+        func vetted(_ reply: String, canRetry: Bool) async throws -> String {
+            guard isDirectFact, !Self.isBlankAfterCleaning(reply),
+                  MemoryContextComposer.containsUnsupportedCausal(reply, facts: facts) else { return deliver(reply) }
+            var candidate = reply
+            if canRetry {
+                try Task.checkCancellation()
+                logger.warning("Reply added an unsupported reason; retrying once without history")
+                let isolated = Self.appendingToLastUserTurn(
+                    buildChatMessages(prompt: prompt, history: [], context: context), Self.noInventionRetryInstruction
+                )
+                let retry = try await backend.generateStream(
+                    request: LLMGenerationRequest(messages: isolated, maxTokens: 512, temperature: 0.1, topP: 0.9, repetitionPenalty: nil),
+                    onToken: sink
+                )
+                if !Self.isBlankAfterCleaning(retry) { candidate = retry }
+            }
+            return deliver(MemoryContextComposer.strippingUnsupportedCausal(candidate, facts: facts))
+        }
+        guard Self.isBlankAfterCleaning(firstAttempt) || ignoresFacts else { return try await vetted(firstAttempt, canRetry: true) }
 
         try Task.checkCancellation()
         if ignoresFacts {
@@ -309,7 +329,7 @@ class AIModelManager: ObservableObject, OSKOAIManaging {
                 messages: isolated, maxTokens: 512, temperature: 0.1, topP: 0.9, repetitionPenalty: nil
             )
             let retry = try await backend.generateStream(request: isolatedRequest, onToken: sink)
-            if !Self.isBlankAfterCleaning(retry) { return deliver(retry) }
+            if !Self.isBlankAfterCleaning(retry) { return try await vetted(retry, canRetry: false) }
             // Still blank: fall through to the blank-specific retry below.
         }
 
@@ -326,6 +346,16 @@ class AIModelManager: ObservableObject, OSKOAIManaging {
     nonisolated static let groundedTemperature: Float = 0.3
 
     nonisolated static let blankRetryInstruction = "\n\n(Responde ahora con una frase de texto en el idioma de la pregunta y solo al final la etiqueta [EMOTION:x]. No respondas solo con la etiqueta.)"
+
+    nonisolated static let noInventionRetryInstruction = "\n\n(Responde solo con lo que dicen los datos, sin añadir motivos, causas ni opiniones.)"
+
+    nonisolated static func appendingToLastUserTurn(_ messages: [LLMChatMessage], _ text: String) -> [LLMChatMessage] {
+        var messages = messages
+        if let last = messages.indices.last, messages[last].role == .user {
+            messages[last] = LLMChatMessage(role: .user, content: messages[last].content + text)
+        }
+        return messages
+    }
 
     nonisolated static func strengthenedRetry(of request: LLMGenerationRequest) -> LLMGenerationRequest {
         var messages = request.messages
@@ -375,8 +405,8 @@ class AIModelManager: ObservableObject, OSKOAIManaging {
             ? "Pregunta de Oscar sobre sí mismo (sobre Oscar, no sobre ti)"
             : "Pregunta de Oscar"
         let instruction = MemoryContextComposer.isYesNoPreferenceQuestion(prompt)
-            ? "(Responde a Oscar empezando con «Sí» o «No» y una frase corta en segunda persona, según los datos.)"
-            : "(Responde a Oscar en una frase corta, en segunda persona, usando esos datos si responden la pregunta.)"
+            ? "(Responde a Oscar empezando con «Sí» o «No» y una frase corta en segunda persona, según los datos. Responde solo con lo que dicen los datos; no agregues motivos, causas, opiniones ni detalles que no estén en ellos.)"
+            : "(Responde a Oscar en una frase corta, en segunda persona, usando esos datos si responden la pregunta. Responde solo con lo que dicen los datos; no agregues motivos, causas, opiniones ni detalles que no estén en ellos.)"
         return "Datos que sabes de Oscar (el humano que te escribe, no tú):\n\(list)\n\n\(label): \(prompt)\n\(instruction)"
     }
 
@@ -446,7 +476,14 @@ class AIModelManager: ObservableObject, OSKOAIManaging {
             let sanitized = Self.sanitizeMemoryObservation(rawResult)
             logger.debug("Memory extraction completed (saved: \(sanitized != nil, privacy: .public))")
             return sanitized
+        } catch is CancellationError {
+            logger.debug("Memory extraction cancelled (superseded by a newer message)")
+            return nil
         } catch {
+            if Task.isCancelled {
+                logger.debug("Memory extraction cancelled (superseded by a newer message)")
+                return nil
+            }
             logger.error("Memory extraction failed: \(error.localizedDescription, privacy: .public)")
             return nil
         }
@@ -486,7 +523,14 @@ class AIModelManager: ObservableObject, OSKOAIManaging {
                     return result.accepted
                 }
                 logger.debug("Memory extraction attempt \(attempt, privacy: .public): unparseable output")
+            } catch is CancellationError {
+                logger.debug("Memory extraction cancelled (superseded by a newer message)")
+                return []
             } catch {
+                if Task.isCancelled {
+                    logger.debug("Memory extraction cancelled (superseded by a newer message)")
+                    return []
+                }
                 logger.error("Memory extraction failed: \(error.localizedDescription, privacy: .public)")
                 return []
             }

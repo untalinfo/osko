@@ -424,6 +424,140 @@ struct AIModelManagerTests {
         #expect(shown == ["No ", "lo sé. ", "[EMOTION:idle]"])
     }
 
+    @Test("Grounded replies never show an invented reason: retry once, then strip the clause")
+    @MainActor
+    func groundedRepliesDoNotInventReasons() async throws {
+        let context = "MEMORIAS RECUPERADAS:\n- El usuario decidió usar Postgres para su backend"
+        let invented = "Decidiste usar Postgres para tu backend porque te atrae su facilidad de uso. [EMOTION:idle]"
+        let clean = "Decidiste usar Postgres para tu backend. [EMOTION:idle]"
+
+        // 1. The retry (isolated, with the extra instruction) is clean: it is what the UI sees.
+        let backend = MockLLMBackend()
+        await backend.configureSequence([[invented], [clean]])
+        let manager = AIModelManager(backend: backend)
+        await manager.loadModel()
+        var shown: [String] = []
+        let output = try await manager.generateResponse(prompt: "¿qué decidí sobre el backend?", history: [], context: context) { shown.append($0) }
+        #expect(!output.lowercased().contains("porque"))
+        #expect(shown == [clean])
+        let requests = await backend.generateRequests
+        #expect(requests.count == 2)
+        #expect(requests[1].messages.last?.content.contains("sin añadir motivos") == true)
+        #expect(requests[1].temperature == 0.1)
+
+        // 2. The retry still invents: the clause is cut deterministically, the fact survives.
+        await backend.configureSequence([[invented], ["Decidiste usar Postgres para tu backend, ya que es robusto. [EMOTION:idle]"]])
+        shown = []
+        let stripped = try await manager.generateResponse(prompt: "¿qué decidí sobre el backend?", history: [], context: context) { shown.append($0) }
+        let text = CharacterEngine.parseResponse(stripped).cleanText
+        #expect(text == "Decidiste usar Postgres para tu backend.")
+        #expect(shown.count == 1)
+
+        // 3. English markers.
+        await backend.configureSequence([["You decided to use Postgres because it scales. [EMOTION:idle]"], ["You decided to use Postgres since it is fast. [EMOTION:idle]"]])
+        let en = try await manager.generateResponse(prompt: "what did I decide about the backend?", history: [], context: "MEMORIAS RECUPERADAS:\n- El usuario decidió usar Postgres para su backend") { _ in }
+        #expect(CharacterEngine.parseResponse(en).cleanText == "You decided to use Postgres.")
+
+        // 4. A marker the stored fact itself contains is supported: no retry, reply untouched.
+        let before = await backend.generateRequests.count
+        await backend.configureSequence([["Decidiste usar Postgres porque es gratis. [EMOTION:idle]"]])
+        let supported = try await manager.generateResponse(
+            prompt: "¿qué decidí sobre el backend?", history: [],
+            context: "MEMORIAS RECUPERADAS:\n- El usuario decidió usar Postgres porque es gratis"
+        ) { _ in }
+        #expect(CharacterEngine.parseResponse(supported).cleanText == "Decidiste usar Postgres porque es gratis.")
+        #expect(await backend.generateRequests.count == before + 1)
+    }
+
+    @Test("strippingUnsupportedCausal cuts only the unsupported clause and keeps the emotion tag")
+    func strippingUnsupportedCausalUnit() {
+        let facts = ["El usuario se llama Oscar"]
+        #expect(MemoryContextComposer.strippingUnsupportedCausal("Te llamas Oscar, lo que te hace único. Un saludo. [EMOTION:idle]", facts: facts)
+            == "Te llamas Oscar. Un saludo. [EMOTION:idle]")
+        #expect(MemoryContextComposer.strippingUnsupportedCausal("Te llamas Oscar así que hola [EMOTION:idle]", facts: facts)
+            == "Te llamas Oscar. [EMOTION:idle]")
+        #expect(MemoryContextComposer.strippingUnsupportedCausal("Te llamas Oscar.", facts: facts) == "Te llamas Oscar.")
+        // Marker as part of another word is not a marker.
+        #expect(!MemoryContextComposer.containsUnsupportedCausal("Te llamas Oscar, el sinceramente famoso.", facts: facts))
+        // Nothing left after the cut: fall back to the stored fact.
+        #expect(CharacterEngine.parseResponse(MemoryContextComposer.strippingUnsupportedCausal("Porque sí.", facts: facts)).cleanText
+            == "Te llamas Oscar.")
+    }
+
+    @Test("A send rejected while the model loads keeps the text, sets a status and stores nothing")
+    @MainActor
+    func rejectedWhileModelLoading() async throws {
+        let backend = MockLLMBackend()
+        let manager = AIModelManager(backend: backend) // never loaded
+        let directory = makeIsolatedTempDirectory()
+        let store = SQLiteMemoryStore(directory: directory)
+        let viewModel = OSKOViewModel(aiManager: manager, memoryManager: store, autoLoad: false, isVoiceOutputEnabled: false)
+
+        viewModel.userInput = "no me gusta la remolacha"
+        viewModel.sendMessage()
+        #expect(viewModel.userInput == "no me gusta la remolacha")
+        #expect(viewModel.inputStatus == OSKOViewModel.modelLoadingStatus)
+        #expect(viewModel.chatHistory.isEmpty)
+        #expect(!viewModel.isThinking)
+        await viewModel.lastResponseTask?.value
+        #expect(await store.records().isEmpty) // rule facts are not saved for an unprocessed message
+        #expect(await backend.generateRequests.isEmpty)
+
+        // Editing the text dismisses the status.
+        viewModel.userInput = "no me gusta la remolacha."
+        #expect(viewModel.inputStatus == nil)
+    }
+
+    @Test("A send rejected while a reply is in flight keeps the text, sets a status and stores nothing; normal sends clear the input")
+    @MainActor
+    func rejectedWhileReplyInFlight() async throws {
+        let backend = MockLLMBackend()
+        await backend.configureGeneration(chunks: ["Hola. [EMOTION:idle]"], delayNanoseconds: 300_000_000)
+        let manager = AIModelManager(backend: backend)
+        await manager.loadModel()
+        let store = SQLiteMemoryStore(directory: makeIsolatedTempDirectory())
+        let viewModel = OSKOViewModel(aiManager: manager, memoryManager: store, autoLoad: false, isVoiceOutputEnabled: false)
+
+        viewModel.userInput = "hola"
+        viewModel.sendMessage()
+        #expect(viewModel.userInput.isEmpty) // normal send clears the input
+        #expect(viewModel.inputStatus == nil)
+        #expect(viewModel.isThinking)
+
+        viewModel.userInput = "no me gusta el café"
+        viewModel.sendMessage()
+        #expect(viewModel.userInput == "no me gusta el café")
+        #expect(viewModel.inputStatus == OSKOViewModel.replyInFlightStatus)
+        #expect(viewModel.chatHistory.filter(\.isUser).count == 1)
+
+        await viewModel.lastResponseTask?.value
+        await viewModel.lastMemoryExtractionTask?.value
+        #expect(await store.records().isEmpty)
+
+        // Now that OSKO is free, the kept text sends normally and its rule fact is stored.
+        viewModel.sendMessage()
+        #expect(viewModel.userInput.isEmpty)
+        await viewModel.lastResponseTask?.value
+        await viewModel.lastMemoryExtractionTask?.value
+        #expect(await store.records().contains { $0.content.contains("café") })
+    }
+
+    @Test("Extraction cancelled mid-flight returns no facts without throwing")
+    func cancelledExtractionIsQuiet() async {
+        let backend = MockLLMBackend()
+        await backend.configureGeneration(chunks: ["{\"facts\":[]}"], delayNanoseconds: 2_000_000_000)
+        let manager = AIModelManager(backend: backend)
+        await manager.loadModel()
+        let task = Task { await manager.extractMemoryFacts(userPrompt: "vivo en Lima", aiResponse: "ok") }
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        task.cancel()
+        #expect(await task.value.isEmpty)
+        let observation = Task { await manager.extractMemoryObservation(userPrompt: "vivo en Lima", aiResponse: "ok") }
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        observation.cancel()
+        #expect(await observation.value == nil)
+    }
+
     @Test("Blank twice: the view model shows a fallback line instead of nothing")
     @MainActor
     func blankTwiceShowsFallback() async throws {
@@ -540,7 +674,7 @@ struct AIModelManagerTests {
         #expect(req.messages[2] == LLMChatMessage(role: .assistant, content: "Respuesta previa"))
         #expect(req.messages[3].role == .user)
         #expect(req.messages[3].content.contains("- Prefiere Swift"))
-        #expect(req.messages[3].content.hasSuffix("¿Seguimos?\n(Responde a Oscar en una frase corta, en segunda persona, usando esos datos si responden la pregunta.)"))
+        #expect(req.messages[3].content.hasSuffix("¿Seguimos?\n(Responde a Oscar en una frase corta, en segunda persona, usando esos datos si responden la pregunta. Responde solo con lo que dicen los datos; no agregues motivos, causas, opiniones ni detalles que no estén en ellos.)"))
 
         // Ungrounded turns keep the conversational defaults.
         await backend.configureGeneration(chunks: ["Hola [EMOTION:idle]"])

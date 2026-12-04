@@ -53,7 +53,16 @@ struct ChatMessage: Identifiable, Equatable {
 
 /// OSKOViewModel is the central coordinator between the AI Engine, Memory, Panel Presence, Gaze, and Voice Senses.
 class OSKOViewModel: ObservableObject {
-    @Published var userInput: String = ""
+    @Published var userInput: String = "" {
+        didSet { if inputStatus != nil, userInput != oldValue { clearInputStatus() } }
+    }
+    /// Short status line shown when a send is rejected (model still loading / reply in flight). The typed text is kept.
+    @Published private(set) var inputStatus: String?
+    nonisolated static let maxVoiceSendWaitTicks = 240
+    nonisolated static let voiceSendPollNanoseconds: UInt64 = 250_000_000
+    nonisolated static let modelLoadingStatus = "Still loading the model…"
+    nonisolated static let replyInFlightStatus = "Wait for the current reply…"
+    private var inputStatusTask: Task<Void, Never>?
     @Published private(set) var chatHistory: [ChatMessage] = []
     @Published private(set) var currentEmotion: OSKOEmotion = .idle
     @Published private(set) var isThinking: Bool = false
@@ -172,6 +181,22 @@ class OSKOViewModel: ObservableObject {
         }
     }
 
+    private func rejectSend(_ status: String) {
+        inputStatusTask?.cancel()
+        inputStatus = status
+        inputStatusTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 4_000_000_000)
+            guard !Task.isCancelled else { return }
+            self?.inputStatus = nil
+        }
+    }
+
+    private func clearInputStatus() {
+        inputStatusTask?.cancel()
+        inputStatusTask = nil
+        inputStatus = nil
+    }
+
     private func scheduleAutoSendAfterSilence(isFinal: Bool) {
         guard enableAutoSendOnSilence else { return }
         silenceAutoSendTask?.cancel()
@@ -186,7 +211,17 @@ class OSKOViewModel: ObservableObject {
             }
             guard !Task.isCancelled else { return }
             let currentText = self.userInput.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !currentText.isEmpty, self.isModelLoaded, !self.isThinking else { return }
+            guard !currentText.isEmpty else { return }
+            // A voice message finalized while the model loads or a reply is in flight is kept and sent as soon
+            // as OSKO is ready (typing or a newer transcript cancels this task), never silently dropped.
+            var waited = 0
+            while !(self.isModelLoaded && !self.isThinking) {
+                guard waited < Self.maxVoiceSendWaitTicks else { return }
+                waited += 1
+                try? await Task.sleep(nanoseconds: Self.voiceSendPollNanoseconds)
+                guard !Task.isCancelled,
+                      !self.userInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+            }
             if self.speechRecognizer.isListening {
                 self.speechRecognizer.stopListening()
                 self.syncSpeechRecognizerState()
@@ -321,7 +356,12 @@ class OSKOViewModel: ObservableObject {
         interruptMemoryExtraction()
 
         let trimmedInput = userInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedInput.isEmpty, !isThinking, isModelLoaded else { return }
+        guard !trimmedInput.isEmpty else { return }
+        // A rejected message is NOT processed: the text stays in the input field, a status line explains why, and
+        // nothing is stored (not even the rule-based facts, which only run for messages that are actually sent).
+        guard isModelLoaded else { rejectSend(Self.modelLoadingStatus); return }
+        guard !isThinking else { rejectSend(Self.replyInFlightStatus); return }
+        clearInputStatus()
 
         if speechRecognizer.isListening {
             speechRecognizer.stopListening()

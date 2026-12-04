@@ -265,6 +265,15 @@ struct NotchView: View {
             }
             .padding(.horizontal)
             .padding(.top, 12)
+        } else if let status = viewModel.inputStatus {
+            HStack(spacing: 6) {
+                Text(status)
+                    .font(.caption2)
+                    .foregroundStyle(Color.oskoAmber)
+                Spacer()
+            }
+            .padding(.horizontal)
+            .padding(.top, 12)
         } else if viewModel.isThinking {
             HStack(spacing: 6) {
                 Circle()
@@ -303,7 +312,8 @@ struct NotchView: View {
     }
 
     private func submitMessage() {
-        guard canSend else { return }
+        // Always go through sendMessage when there is text: a rejected send keeps the text and shows a status line.
+        guard !viewModel.userInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         withAnimation(.spring(response: 0.30, dampingFraction: 0.85)) {
             viewModel.setPanelExpanded(true)
         }
