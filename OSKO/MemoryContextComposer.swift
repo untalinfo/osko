@@ -27,6 +27,30 @@ nonisolated enum MemoryContextComposer {
         var yesNoPreference = false
         /// Content words of the question that name the item ("remolacha").
         var itemTerms: [String] = []
+        /// "¿en qué proyecto estoy trabajando?", "what am I building?"
+        var project = false
+        /// "¿qué decidí sobre el backend?", "what did I decide?"
+        var decision = false
+        /// Content words of a project/decision question ("backend") used to order matching facts first.
+        var topicTerms: [String] = []
+    }
+
+    private static let projectQueryWords: Set<String> = [
+        "proyecto", "proyectos", "construyendo", "trabajando", "desarrollando", "armando", "building", "project", "projects",
+        "developing", "creating",
+    ]
+    private static let decisionQueryWords: Set<String> = [
+        "decidi", "decidimos", "decision", "decisiones", "decisions", "decide", "decided", "elegi", "elegimos",
+    ]
+    private static let projectQueryPhrases = ["working on", "estoy haciendo", "estoy creando", "estoy programando"]
+
+    /// (isProject, isDecision) for a folded, punctuation-collapsed question. Shared with the FTS query builder.
+    static func projectDecisionIntent(collapsed: String) -> (project: Bool, decision: Bool) {
+        let words = Set(collapsed.split(separator: " ").map(String.init))
+        let project = !words.isDisjoint(with: projectQueryWords)
+            || projectQueryPhrases.contains { MemoryTextRules.containsWholePhrase(collapsed, phrase: $0) }
+        let decision = !words.isDisjoint(with: decisionQueryWords)
+        return (project, decision)
     }
 
     /// Words that never name a specific item in a preference question.
@@ -68,6 +92,19 @@ nonisolated enum MemoryContextComposer {
             intent.itemTerms = terms
             intent.yesNoPreference = !terms.isEmpty && MemoryExtractionPreFilter.isQuestionMessage(prompt)
         }
+        let pd = projectDecisionIntent(collapsed: collapsed)
+        // Only a QUESTION about projects/decisions retrieves them as an intent (statements fall back to FTS ranking).
+        if MemoryExtractionPreFilter.isQuestionMessage(prompt) {
+            intent.project = pd.project
+            intent.decision = pd.decision
+            if intent.project || intent.decision {
+                intent.topicTerms = collapsed.split(separator: " ").map(String.init).filter {
+                    $0.count >= 4 && !MemoryQueryBuilder.stopwords.contains($0) && !projectQueryWords.contains($0)
+                        && !decisionQueryWords.contains($0) && !genericPreferenceWords.contains($0)
+                        && !["sobre", "about", "estoy", "estoy", "proyecto", "decidi"].contains($0)
+                }
+            }
+        }
         intent.aboutMe = has([
             "sobre mi", "de mi", "acerca de mi", "sabes de mi", "que sabes", "que recuerdas",
             "about me", "know about me", "remember about me", "tell me about myself", "what do you know",
@@ -79,7 +116,7 @@ nonisolated enum MemoryContextComposer {
     /// Small talk and general questions are NOT recall questions.
     static func isRecallQuestion(_ prompt: String) -> Bool {
         let intent = intent(for: prompt, isName: false, isIdentity: false)
-        if intent.dislike || intent.like || intent.aboutMe { return true }
+        if intent.dislike || intent.like || intent.aboutMe || intent.project || intent.decision { return true }
         let collapsed = MemoryTextRules.collapseWords(MemoryTextRules.normalizeFolded(prompt))
         let words = Set(collapsed.split(separator: " ").map(String.init))
         let nameAsk = !words.isDisjoint(with: ["llamo", "nombre", "name"]) && intent.personal
@@ -102,6 +139,12 @@ nonisolated enum MemoryContextComposer {
         (#"^(?:el usuario|oscar) prefiere (.+)$"#, "Prefieres $1"),
         (#"^(?:el usuario|oscar) tiene (.+)$"#, "Tienes $1"),
         (#"^(?:el usuario|oscar) es (.+)$"#, "Eres $1"),
+        (#"^el usuario está (construyendo|desarrollando|armando|creando|haciendo|diseñando|programando|montando|lanzando|trabajando) (.+)$"#, "Estás $1 $2"),
+        (#"^el usuario decidió usar (.+)$"#, "Decidiste usar $1"),
+        (#"^el (proyecto|juego|bot) del usuario se llama (.+)$"#, "Tu $1 se llama $2"),
+        (#"^la (app|aplicación|startup) del usuario se llama (.+)$"#, "Tu $1 se llama $2"),
+        (#"^the user is (building|developing|creating|making|designing|programming|working) (.+)$"#, "You are $1 $2"),
+        (#"^the user decided to use (.+)$"#, "You decided to use $1"),
     ]
 
     /// Rewrites well-known third-person fact shapes to the second person ("El usuario se llama Oscar." ->
@@ -113,7 +156,8 @@ nonisolated enum MemoryContextComposer {
             guard let regex = try? NSRegularExpression(pattern: rule.pattern, options: [.caseInsensitive]) else { continue }
             let range = NSRange(trimmed.startIndex..., in: trimmed)
             if regex.firstMatch(in: trimmed, options: [], range: range) != nil {
-                return regex.stringByReplacingMatches(in: trimmed, options: [], range: range, withTemplate: rule.template)
+                let rewritten = regex.stringByReplacingMatches(in: trimmed, options: [], range: range, withTemplate: rule.template)
+                return secondPersonPossessives(rewritten)
             }
         }
         return trimmed
@@ -150,12 +194,14 @@ nonisolated enum MemoryContextComposer {
     static func isDirectFactQuestion(_ prompt: String) -> Bool {
         let query = MemoryQueryBuilder.build(prompt: prompt)
         let intent = intent(for: prompt, isName: query.isName, isIdentity: query.isIdentity)
-        return intent.name || intent.dislike || intent.like || isRecallQuestion(prompt)
+        return intent.name || intent.dislike || intent.like || intent.project || intent.decision || isRecallQuestion(prompt)
     }
 
     /// Words that carry the payload of a fact (not subject/verb scaffolding): folded, >= 5 letters.
     static func keyTerms(of fact: String) -> Set<String> {
-        let scaffolding: Set<String> = ["usuario", "gusta", "gustan", "llama", "llamas", "llamo", "agrada", "encanta",
+        let scaffolding: Set<String> = ["construyendo", "desarrollando", "armando", "creando", "haciendo", "trabajando", "programando",
+                                        "disenando", "montando", "lanzando", "decidio", "building", "developing", "creating", "making",
+                                        "working", "designing", "decided", "proyecto", "usuario", "gusta", "gustan", "llama", "llamas", "llamo", "agrada", "encanta",
                                         "prefiere", "prefieres", "vive", "vives", "trabaja", "trabajas", "estudia"]
         let words = MemoryTextRules.collapseWords(MemoryTextRules.normalizeFolded(fact)).split(separator: " ").map(String.init)
         return Set(words.filter { $0.count >= 5 && !scaffolding.contains($0) })
@@ -168,6 +214,15 @@ nonisolated enum MemoryContextComposer {
         let terms = facts.flatMap { keyTerms(of: $0) }
         guard !terms.isEmpty else { return true }
         return terms.contains { text.contains(String($0.prefix(max(5, $0.count - 2)))) }
+    }
+
+    /// "para su backend" / "para mi hermano" inside a rewritten fact now addresses the user: "tu".
+    private static func secondPersonPossessives(_ text: String) -> String {
+        var out = " " + text + " "
+        for (from, to) in [(" su ", " tu "), (" sus ", " tus "), (" mi ", " tu "), (" mis ", " tus "), (" their ", " your "), (" my ", " your ")] {
+            out = out.replacingOccurrences(of: from, with: to)
+        }
+        return out.trimmingCharacters(in: .whitespaces)
     }
 
     // MARK: Fact classification
@@ -207,6 +262,20 @@ nonisolated enum MemoryContextComposer {
             .contains { (" " + folded + " ").contains($0) }
     }
 
+    static func isProjectFact(_ content: String) -> Bool {
+        let folded = MemoryTextRules.collapseWords(MemoryTextRules.normalizeFolded(content))
+        return ["esta construyendo", "esta desarrollando", "esta armando", "esta creando", "esta haciendo", "esta trabajando en",
+                "esta programando", "esta disenando", "esta montando", "esta lanzando", "proyecto del usuario se llama",
+                "app del usuario se llama", "is building", "is developing", "is creating", "is making", "is designing",
+                "is working on", "is programming", "s project is called", "s app is called"]
+            .contains { folded.contains($0) }
+    }
+
+    static func isDecisionFact(_ content: String) -> Bool {
+        let folded = MemoryTextRules.collapseWords(MemoryTextRules.normalizeFolded(content))
+        return folded.contains("decidio usar") || folded.contains("decided to use") || folded.contains("decidio ")
+    }
+
     static func isNameFact(_ content: String) -> Bool {
         let tokens = Set(MemoryTextRules.tokenize(MemoryTextRules.normalizeFolded(content)))
         return !tokens.isDisjoint(with: MemoryTextRules.nameContentTerms)
@@ -242,6 +311,19 @@ nonisolated enum MemoryContextComposer {
         let profileFacts = clean(profile)
         var pool = clean(profileFacts + rankedFacts)
 
+        if intent.project || intent.decision {
+            // Stored projects / decisions first; the ones that mention the asked topic ("backend") lead.
+            let matching: [String] = pool.filter { intent.decision ? isDecisionFact($0) : isProjectFact($0) }
+            func overlap(_ fact: String) -> Int {
+                let folded = MemoryTextRules.collapseWords(MemoryTextRules.normalizeFolded(fact))
+                var count = 0
+                for term in intent.topicTerms where folded.contains(String(term.prefix(max(4, term.count - 2)))) { count += 1 }
+                return count
+            }
+            let scored: [(offset: Int, element: String, score: Int)] = matching.enumerated().map { ($0.offset, $0.element, overlap($0.element)) }
+            let ordered = scored.sorted { $0.score != $1.score ? $0.score > $1.score : $0.offset < $1.offset }.map { $0.element }
+            return Array(ordered.prefix(3))
+        }
         if intent.yesNoPreference {
             // A yes/no question about one item: the stored preference for THAT item, whatever its polarity,
             // goes first (and alone); without one the honest answer is "I don't know".

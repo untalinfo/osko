@@ -384,6 +384,46 @@ struct AIModelManagerTests {
         #expect(await backend.generateRequests.count == 3)
     }
 
+    @Test("Fact-grounded turns never show the wrong first reply; other turns still stream incrementally")
+    @MainActor
+    func groundedTurnsDoNotFlickerWrongText() async throws {
+        let backend = MockLLMBackend()
+        await backend.configureSequence([["Sí, ", "te gusta ", "la remolacha. [EMOTION:idle]"], ["No, ", "no te gusta la remolacha. [EMOTION:idle]"]])
+        let manager = AIModelManager(backend: backend)
+        await manager.loadModel()
+
+        var shown: [String] = []
+        let output = try await manager.generateResponse(
+            prompt: "¿me gusta la remolacha?", history: [],
+            context: "MEMORIAS RECUPERADAS:\n- Al usuario no le gusta la remolacha"
+        ) { shown.append($0) }
+        #expect(CharacterEngine.parseResponse(output).cleanText == "No, no te gusta la remolacha.")
+        // The UI-facing callback only ever saw the validated reply, in one chunk.
+        #expect(shown.joined() == output)
+        #expect(!shown.joined().contains("Sí"))
+        #expect(shown.count == 1)
+        #expect(await backend.generateRequests.count == 2)
+
+        // A faithful first reply is delivered once, unchanged.
+        await backend.configureSequence([["No, no te gusta la remolacha. [EMOTION:idle]"]])
+        shown = []
+        _ = try await manager.generateResponse(
+            prompt: "¿me gusta la remolacha?", history: [],
+            context: "MEMORIAS RECUPERADAS:\n- Al usuario no le gusta la remolacha"
+        ) { shown.append($0) }
+        #expect(shown == ["No, no te gusta la remolacha. [EMOTION:idle]"])
+
+        // Non-fact turns (small talk, or a question with no stored fact) still stream token by token.
+        await backend.configureSequence([["Hola ", "Oscar. ", "[EMOTION:idle]"]])
+        shown = []
+        _ = try await manager.generateResponse(prompt: "hola", history: [], context: "") { shown.append($0) }
+        #expect(shown == ["Hola ", "Oscar. ", "[EMOTION:idle]"])
+        await backend.configureSequence([["No ", "lo sé. ", "[EMOTION:idle]"]])
+        shown = []
+        _ = try await manager.generateResponse(prompt: "¿a qué me dedico?", history: [], context: "") { shown.append($0) }
+        #expect(shown == ["No ", "lo sé. ", "[EMOTION:idle]"])
+    }
+
     @Test("Blank twice: the view model shows a fallback line instead of nothing")
     @MainActor
     func blankTwiceShowsFallback() async throws {
